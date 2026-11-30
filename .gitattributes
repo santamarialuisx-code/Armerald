@@ -1,0 +1,8 @@
+* text=auto eol=lf
+
+*.gba binary
+*.sav binary
+*.png binary
+*.ico binary
+
+Cargo.lock linguist-generated=true

@@ -1,0 +1,30 @@
+# --- build output ---------------------------------------------------------
+/target/
+/gen/
+
+# --- cartridges, saves and symbol maps (NEVER versioned) -------------------
+*.gba
+*.agb
+*.sav
+*.sa1
+*.sym
+*.map
+
+# The ROM lives here locally; only the placeholder directory is tracked.
+/rom/*
+!/rom/.gitkeep
+
+# A local dump directory may exist in the working tree; never track it.
+/Pokemon - Edicion Esmeralda (Spain)/
+
+# --- tooling / editor / OS noise ------------------------------------------
+.insta/
+*.snap.new
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*~
+**/*.rs.bk
