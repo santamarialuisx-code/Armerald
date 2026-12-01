@@ -232,7 +232,8 @@ impl Cpu {
         let Some(handler) = self.irq_handler else {
             return Ok(());
         };
-        let enabled = self.bus.read16(0x0400_0208) & 1 != 0
+        let enabled = self.cpsr & 0x80 == 0
+            && self.bus.read16(0x0400_0208) & 1 != 0
             && (self.bus.interrupt_flags() & self.bus.read16(0x0400_0200)) != 0;
         if !enabled {
             return Ok(());
@@ -647,6 +648,11 @@ mod tests {
         cpu.write32(0x0300_7FFC, 0x0800_0000); // user handler pointer
         cpu.bus.request_interrupt(0); // IF: VBlank pending
         let before = cpu.cpsr;
+        cpu.cpsr |= 0x80; // IRQ disabled
+        cpu.service_interrupts()
+            .expect("masked interrupt is ignored");
+        assert_eq!(cpu.stats.interrupts, 0, "CPSR.I must mask the IRQ");
+        cpu.cpsr &= !0x80; // IRQ enabled
         cpu.service_interrupts().expect("handler returns");
         assert_eq!(cpu.stats.interrupts, 1);
         assert_eq!(cpu.regs[4], 0x1234, "handler ran");

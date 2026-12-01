@@ -364,7 +364,10 @@ impl Bus {
     /// control/count pair, where the second half starts the transfer.
     pub fn write32(&mut self, address: u32, value: u32) {
         if matches!(Region::of(address), Some(Region::Io)) {
-            let offset = address - 0x0400_0000;
+            // ARMv4 word stores ignore the low address bits; align before splitting so an
+            // unaligned store cannot land on an odd (and therefore different) register.
+            let aligned = address & !3;
+            let offset = aligned - 0x0400_0000;
             self.write_io16(offset, value as u16);
             self.write_io16(offset + 2, (value >> 16) as u16);
             return;
@@ -767,6 +770,18 @@ mod tests {
         bus.write32(0x0400_00D8, 0x0300_0000);
         bus.write32(0x0400_00DC, 0x8400_0001); // enable, 32-bit, one unit
         assert_eq!(bus.read32(0x0300_0000), 0xCAFE_BABE);
+        assert_eq!(bus.read16(0x0400_00DE) & 0x8000, 0);
+    }
+
+    #[test]
+    fn unaligned_word_writes_to_io_align_down() {
+        let mut bus = bus();
+        bus.write32(0x0200_0000, 0x1234_5678);
+        bus.write32(0x0400_00D4, 0x0200_0000);
+        bus.write32(0x0400_00D8, 0x0300_0000);
+        // One byte past the register pair: ARMv4 aligns the store down to 0xDC.
+        bus.write32(0x0400_00DD, 0x8400_0001);
+        assert_eq!(bus.read32(0x0300_0000), 0x1234_5678);
         assert_eq!(bus.read16(0x0400_00DE) & 0x8000, 0);
     }
 
