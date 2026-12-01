@@ -289,7 +289,9 @@ mod tests {
         let error = Rom::from_bytes(image).expect_err("must be rejected");
         assert!(matches!(
             error,
-            RomError::InvalidEntryPoint { opcode: 0xE3A0_0000 }
+            RomError::InvalidEntryPoint {
+                opcode: 0xE3A0_0000
+            }
         ));
     }
 
@@ -326,7 +328,7 @@ mod tests {
     fn detects_flash1m_and_sii_rtc_signatures() {
         let mut image = synthetic_image();
         image[0x1000..0x100C].copy_from_slice(b"FLASH1M_V103");
-        image[0x2000..0x200A].copy_from_slice(b"SIIRTC_V001");
+        image[0x2000..0x200B].copy_from_slice(b"SIIRTC_V001");
 
         let rom = Rom::from_bytes(image).expect("synthetic image must load");
         let info = rom.detect_save_info();
@@ -367,7 +369,9 @@ mod tests {
 
     #[test]
     fn sha1_reflects_image_contents() {
-        let first = Rom::from_bytes(synthetic_image()).expect("image").sha1_hex();
+        let first = Rom::from_bytes(synthetic_image())
+            .expect("image")
+            .sha1_hex();
 
         let mut altered = synthetic_image();
         altered[0x8000] ^= 0xFF;

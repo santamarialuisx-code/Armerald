@@ -42,7 +42,9 @@ pub enum RomError {
     },
 
     /// The first word is not the unconditional ARM branch every cartridge starts with.
-    #[error("entry point at offset 0x0000 is not an ARM branch instruction (opcode {opcode:#010X})")]
+    #[error(
+        "entry point at offset 0x0000 is not an ARM branch instruction (opcode {opcode:#010X})"
+    )]
     InvalidEntryPoint {
         /// The 32-bit word stored at offset `0x0000`.
         opcode: u32,

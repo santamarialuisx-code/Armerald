@@ -24,9 +24,8 @@ mod save;
 pub use error::RomError;
 pub use header::{
     DEVICE_TYPE_OFFSET, ENTRY_OFFSET, FIXED_VALUE_OFFSET, GAME_CODE_LEN, GAME_CODE_OFFSET,
-    HEADER_CHECKSUM_OFFSET, HEADER_LEN, LOGO_LEN, LOGO_OFFSET, MAIN_UNIT_CODE_OFFSET,
+    HEADER_CHECKSUM_OFFSET, HEADER_LEN, Header, LOGO_LEN, LOGO_OFFSET, MAIN_UNIT_CODE_OFFSET,
     MAKER_CODE_LEN, MAKER_CODE_OFFSET, NINTENDO_LOGO_SHA1, TITLE_LEN, TITLE_OFFSET, VERSION_OFFSET,
-    Header,
 };
 pub use rom::Rom;
 pub use save::{SaveInfo, SaveType, SignatureHit, detect as detect_save_info};
@@ -57,7 +56,7 @@ pub const fn is_valid_cartridge_size(size: usize) -> bool {
 
 #[cfg(test)]
 mod size_tests {
-    use super::{is_valid_cartridge_size, ROM_SIZE_16MIB};
+    use super::{ROM_SIZE_16MIB, is_valid_cartridge_size};
 
     #[test]
     fn accepts_power_of_two_sizes_within_range() {

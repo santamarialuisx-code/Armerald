@@ -200,9 +200,9 @@ mod tests {
     fn find_all_reports_every_occurrence() {
         assert_eq!(find_all(b"abcabcabc", b"abc", 8), vec![0, 3, 6]);
         assert_eq!(find_all(b"abcabcabc", b"abc", 2), vec![0, 3]);
-        assert!(find_all(b"abc", b"xyz").is_empty());
-        assert!(find_all(b"ab", b"abc").is_empty());
-        assert!(find_all(b"abc", b"").is_empty());
+        assert!(find_all(b"abc", b"xyz", 8).is_empty());
+        assert!(find_all(b"ab", b"abc", 8).is_empty());
+        assert!(find_all(b"abc", b"", 8).is_empty());
     }
 
     #[test]

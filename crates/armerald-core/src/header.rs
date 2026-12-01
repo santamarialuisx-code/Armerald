@@ -161,7 +161,7 @@ fn decode_entry_point(opcode: u32) -> Result<u32, RomError> {
 fn ascii_field(bytes: &[u8]) -> String {
     bytes
         .iter()
-        .map(|&byte| byte)
+        .copied()
         .take_while(|&byte| byte != 0)
         .map(|byte| {
             if byte.is_ascii_graphic() || byte == b' ' {
@@ -175,7 +175,7 @@ fn ascii_field(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{complement_check, decode_entry_point, Header, HEADER_LEN, NINTENDO_LOGO_SHA1};
+    use super::{HEADER_LEN, Header, NINTENDO_LOGO_SHA1, complement_check, decode_entry_point};
 
     /// Minimal header-only image: branch to `0x08000204`, titled `POKEMON EMER`, `BPES`.
     fn header_image() -> Vec<u8> {
@@ -218,9 +218,15 @@ mod tests {
     #[test]
     fn entry_point_is_a_signed_pc_relative_branch() {
         // Backwards branch: 0xEAFFFFFE -> 0x08000000 + 8 + (-2 << 2) = 0x08000000.
-        assert_eq!(decode_entry_point(0xEAFF_FFFE).expect("branch"), 0x0800_0000);
+        assert_eq!(
+            decode_entry_point(0xEAFF_FFFE).expect("branch"),
+            0x0800_0000
+        );
         // Forwards branch: 0xEA00007F -> 0x08000204.
-        assert_eq!(decode_entry_point(0xEA00_007F).expect("branch"), 0x0800_0204);
+        assert_eq!(
+            decode_entry_point(0xEA00_007F).expect("branch"),
+            0x0800_0204
+        );
         // Not a branch at all (`mov r0, #0`).
         assert!(decode_entry_point(0xE3A0_0000).is_err());
         // A link branch is not a valid entry point either.

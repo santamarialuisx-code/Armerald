@@ -31,7 +31,10 @@ mod tests {
     #[test]
     fn sha1_matches_published_test_vector() {
         // FIPS 180-1: SHA-1("abc").
-        assert_eq!(hex(&sha1(b"abc")), "a9993e364706816aba3e25717850c26c9cd0d89d");
+        assert_eq!(
+            hex(&sha1(b"abc")),
+            "a9993e364706816aba3e25717850c26c9cd0d89d"
+        );
     }
 
     #[test]
