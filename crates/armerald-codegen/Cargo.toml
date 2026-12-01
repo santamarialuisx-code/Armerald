@@ -1,0 +1,10 @@
+[package]
+name = "armerald-codegen"
+description = "Rust code emission from the analyzed function graph"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
