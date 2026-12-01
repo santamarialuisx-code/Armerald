@@ -1,0 +1,24 @@
+08000204  mov r0, #0x12
+08000208  movs r0, #1
+0800020C  add r0, r0, r1, lsl #2
+08000210  cmp r0, #1
+08000214  mul r0, r1, r0
+08000218  umull r0, r1, r3, r2
+0800021C  swp r0, r1, [r2]
+08000220  ldr r1, [r0, #4]!
+08000224  ldr r0, [r0], #4
+08000228  ldrh r0, [r1, #4]
+0800022C  ldrsb r0, [r1, r2]
+08000230  push {r4, r5, r6, r7, r8, r9, r10, r11, lr}
+08000234  pop {r4, pc}
+08000238  stmia r0, {r0, r1}
+0800023C  bx lr
+08000240  msr cpsr_fc, r0
+08000244  mrs r0, cpsr
+08000248  mcr p15, 0, r0, c1, c0
+0800024C  ldc p1, c0, [r0, #4]
+08000250  swi 0x12
+08000254  b 0x08000264
+08000258  beq 0x08000264
+0800025C  (undefined 0xe1200070)
+08000260  (undefined 0xe16f0f10)

@@ -17,6 +17,9 @@
 # A local dump directory may exist in the working tree; never track it.
 /Pokemon - Edicion Esmeralda (Spain)/
 
+# Public CPU test ROMs, used locally only (see docs/TESTING.md).
+/test-roms/
+
 # --- tooling / editor / OS noise ------------------------------------------
 .insta/
 *.snap.new

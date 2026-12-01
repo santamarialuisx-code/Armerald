@@ -1,0 +1,16 @@
+08300000  strbvc r2, [r3, #-0x777]
+08300004  ldcgt p14, c5, [r0, #-0x1a8]!
+08300008  ldrbcs pc, [r11, #0xac1]
+0830000C  blmi 0x09a254c4
+08300010  ldrbhi r0, [lr], #0xe9b
+08300014  adc r7, r10, #0xf8000000
+08300018  b 0x086e0634
+0830001C  sbcnvs r8, r0, #0x8000000
+08300020  ldrge r7, [r0], -pc, ror r5
+08300024  bichi r8, pc, r2, asr r11
+08300028  rsbcss r11, sp, r9, lsl #5
+0830002C  ldrbvs r9, [r4, -r4, asr r10]
+08300030  (undefined 0x436c41a3)
+08300034  strcc r3, [r0], #-0xaa6
+08300038  andlt r1, r6, #0x40000033
+0830003C  cdpvs p8, 13, c8, c10, c8, 6

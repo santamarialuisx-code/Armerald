@@ -1,0 +1,22 @@
+08001000  movs r0, #0
+08001002  movs r0, r1, lsl #2
+08001004  adds r0, r1, #2
+08001006  subs r0, r1, #2
+08001008  ands r0, r0, r1
+0800100A  cmp r0, r1
+0800100C  muls r0, r1, r0
+0800100E  bx lr
+08001010  push {lr}
+08001012  pop {r4, pc}
+08001014  ldr r0, [pc, #0x10]
+08001016  str r0, [r1, #4]
+08001018  ldrh r0, [r1]
+0800101A  ldr r0, [sp, #4]
+0800101C  add r0, sp, #4
+0800101E  sxth r0, r1
+08001020  sub sp, sp, #8
+08001022  stmia r0!, {r1, r2, r3}
+08001024  swi 0x0
+08001026  b 0x0800102a
+08001028  (undefined 0xbe00)
+0800102A  (undefined 0xba00)
