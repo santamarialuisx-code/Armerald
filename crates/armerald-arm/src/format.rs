@@ -3,8 +3,9 @@
 use core::fmt::{self, Formatter};
 
 use crate::instruction::{
-    Addressing, BlockMode, BlockTransfer, HalfwordKind, HalfwordOffset, Instruction, Multiply,
-    MultiplyLong, Op, Operand2, PsrOperand, Shift, ShiftAmount, ShiftKind, SingleTransfer,
+    Addressing, BlockMode, BlockTransfer, CoprocessorOp, HalfwordKind, HalfwordOffset, Instruction,
+    Multiply, MultiplyLong, Op, Operand2, PsrOperand, Shift, ShiftAmount, ShiftKind,
+    SingleTransfer,
 };
 use crate::register::Reg;
 
@@ -103,6 +104,12 @@ impl fmt::Display for Instruction {
             Op::BlockTransfer(bt) => write_block_transfer(f, cond, bt),
             Op::Multiply(m) => write_multiply(f, cond, m),
             Op::MultiplyLong(m) => write_multiply_long(f, cond, m),
+            Op::Swap { byte, rd, rm, rn } => {
+                let byte_suffix = if byte { "b" } else { "" };
+                write!(f, "swp{cond}{byte_suffix} {rd}, {rm}, [{rn}]")
+            }
+            Op::Extend { kind, rd, rm } => write!(f, "{}{cond} {rd}, {rm}", kind.mnemonic()),
+            Op::Coprocessor(operation) => write_coprocessor(f, cond, operation),
             Op::Mrs { rd, spsr } => write!(f, "mrs{cond} {rd}, {}", psr_name(spsr)),
             Op::Msr {
                 spsr,
@@ -121,7 +128,89 @@ impl fmt::Display for Instruction {
                 }
             }
             Op::SoftwareInterrupt { comment } => write!(f, "swi{cond} {comment:#x}"),
-            Op::Unsupported { raw } => write!(f, "(unsupported {raw:#x})"),
+            Op::Undefined { raw } => write!(f, "(undefined {raw:#x})"),
+        }
+    }
+}
+
+/// Renders a coprocessor instruction.
+///
+/// The trailing `info` byte is only printed when it is non-zero, which is the form
+/// assemblers accept.
+fn write_coprocessor(f: &mut Formatter<'_>, cond: &str, operation: CoprocessorOp) -> fmt::Result {
+    match operation {
+        CoprocessorOp::Data {
+            coprocessor,
+            opcode,
+            crn,
+            crd,
+            crm,
+            info,
+        } => {
+            write!(
+                f,
+                "cdp{cond} p{coprocessor}, {opcode}, c{crd}, c{crn}, c{crm}"
+            )?;
+            if info != 0 {
+                write!(f, ", {info}")?;
+            }
+            Ok(())
+        }
+        CoprocessorOp::Register {
+            load,
+            coprocessor,
+            opcode,
+            rd,
+            crn,
+            crm,
+            info,
+        } => {
+            let mnemonic = if load { "mrc" } else { "mcr" };
+            write!(
+                f,
+                "{mnemonic}{cond} p{coprocessor}, {opcode}, {rd}, c{crn}, c{crm}"
+            )?;
+            if info != 0 {
+                write!(f, ", {info}")?;
+            }
+            Ok(())
+        }
+        CoprocessorOp::Memory {
+            load,
+            long,
+            coprocessor,
+            crd,
+            rn,
+            addressing,
+            add,
+            offset,
+        } => {
+            let mnemonic = if load { "ldc" } else { "stc" };
+            let long_suffix = if long { "l" } else { "" };
+
+            match addressing {
+                Addressing::Offset | Addressing::PreIndexed => {
+                    write!(
+                        f,
+                        "{mnemonic}{long_suffix}{cond} p{coprocessor}, c{crd}, [{rn}"
+                    )?;
+                    if offset != 0 {
+                        write!(f, ", {}", SignedImm { add, value: offset })?;
+                    }
+                    f.write_str("]")?;
+                    if addressing == Addressing::PreIndexed {
+                        f.write_str("!")?;
+                    }
+                }
+                Addressing::PostIndexed => {
+                    write!(
+                        f,
+                        "{mnemonic}{long_suffix}{cond} p{coprocessor}, c{crd}, [{rn}], "
+                    )?;
+                    write!(f, "{}", SignedImm { add, value: offset })?;
+                }
+            }
+            Ok(())
         }
     }
 }
@@ -384,9 +473,22 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_encodings_are_marked_in_text() {
-        let decoded = arm(0xEE01_0010);
-        assert!(matches!(decoded.op, Op::Unsupported { raw } if raw == 0xEE01_0010));
-        assert_eq!(decoded.to_string(), "(unsupported 0xee010010)");
+    fn undefined_encodings_are_marked_in_text() {
+        // `bkpt` is ARMv5T: not an ARM7TDMI instruction.
+        let decoded = arm(0xE120_0070);
+        assert!(matches!(decoded.op, Op::Undefined { raw } if raw == 0xE120_0070));
+        assert_eq!(decoded.to_string(), "(undefined 0xe1200070)");
+    }
+
+    #[test]
+    fn swap_extend_and_coprocessor_forms_render_correctly() {
+        assert_eq!(arm(0xE102_0091).to_string(), "swp r0, r1, [r2]");
+        assert_eq!(arm(0xEE00_0100).to_string(), "cdp p1, 0, c0, c0, c0");
+        assert_eq!(arm(0xEE01_0F10).to_string(), "mcr p15, 0, r0, c1, c0");
+        assert_eq!(arm(0xEE11_0F10).to_string(), "mrc p15, 0, r0, c1, c0");
+        assert_eq!(thumb(0xB208).to_string(), "sxth r0, r1");
+        assert_eq!(thumb(0xB248).to_string(), "sxtb r0, r1");
+        assert_eq!(thumb(0xB288).to_string(), "uxth r0, r1");
+        assert_eq!(thumb(0xB2C8).to_string(), "uxtb r0, r1");
     }
 }

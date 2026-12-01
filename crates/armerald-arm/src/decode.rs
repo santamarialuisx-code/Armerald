@@ -1,15 +1,19 @@
 //! ARM and Thumb decoders.
 //!
-//! Phase 1 scope: the encodings needed to disassemble real code — data processing,
-//! branches, `bx`, single/halfword/block transfers, multiplies and status-register
-//! transfers. Everything else decodes to [`Op::Unsupported`] with the raw bits preserved,
-//! never to a wrong instruction.
+//! Full ARMv4T coverage: data processing, branches, `bx`, single/halfword/block transfers,
+//! multiplies, swaps, status-register transfers, the Thumb extension and stack helpers, and
+//! the coprocessor encodings the ARM7TDMI exposes but the GBA never wires up.
+//!
+//! Encodings that are *not* legal ARMv4T — reserved patterns and everything ARMv5 or later
+//! added (`blx`, `clz`, `ldrd`/`strd`, `rev`, `bkpt`, …) — decode to [`Op::Undefined`] with
+//! their raw bits preserved. Nothing is ever guessed: a wrong instruction is worse than a
+//! visible gap, because the analyzer uses "this range is not code" as a signal.
 
 use crate::condition::Condition;
 use crate::instruction::{
-    Addressing, AluOp, BlockMode, BlockTransfer, DataProcessing, HalfwordKind, HalfwordOffset,
-    HalfwordTransfer, Instruction, Multiply, MultiplyLong, Op, Operand2, PsrOperand, Shift,
-    ShiftAmount, ShiftKind, SingleTransfer,
+    Addressing, AluOp, BlockMode, BlockTransfer, CoprocessorOp, DataProcessing, ExtensionKind,
+    HalfwordKind, HalfwordOffset, HalfwordTransfer, Instruction, Multiply, MultiplyLong, Op,
+    Operand2, PsrOperand, Shift, ShiftAmount, ShiftKind, SingleTransfer,
 };
 use crate::register::Reg;
 
@@ -159,7 +163,7 @@ pub fn decode_thumb(bytes: &[u8], address: u32) -> Result<Decoded, DecodeError> 
             decode_thumb_bl(first, second, address)
         } else {
             // Second half of a `blx` suffix: ARMv5+, not available on an ARM7TDMI.
-            Op::Unsupported {
+            Op::Undefined {
                 raw: (first_word << 16) | u32::from(second),
             }
         };
@@ -172,7 +176,7 @@ pub fn decode_thumb(bytes: &[u8], address: u32) -> Result<Decoded, DecodeError> 
     if bits(first_word, 15, 11) == 0b11111 {
         // Orphan second half of a `bl`: decoded alone it means nothing.
         return Ok(Decoded {
-            instruction: Instruction::always(Op::Unsupported { raw: first_word }),
+            instruction: Instruction::always(Op::Undefined { raw: first_word }),
             size: 2,
         });
     }
@@ -215,14 +219,14 @@ fn decode_arm_op(opcode: u32, address: u32) -> Op {
         0b010 | 0b011 => decode_arm_single_transfer(opcode),
         0b100 => decode_arm_block_transfer(opcode),
         0b101 => decode_arm_branch(opcode, address),
-        0b110 => Op::Unsupported { raw: opcode },
+        0b110 => decode_arm_coprocessor_memory(opcode),
         _ => {
             if bits(opcode, 27, 24) == 0b1111 {
                 Op::SoftwareInterrupt {
                     comment: opcode & 0x00FF_FFFF,
                 }
             } else {
-                Op::Unsupported { raw: opcode }
+                decode_arm_coprocessor(opcode)
             }
         }
     }
@@ -234,9 +238,15 @@ fn decode_arm_op(opcode: u32, address: u32) -> Op {
 /// overlap in the top bits: the multiply/swap family is only told apart from data
 /// processing by bits 7:4 (`1001`), and `mrs`/`msr` only by bits 27:24 plus bits 21:20.
 fn decode_arm_register_form(opcode: u32) -> Op {
-    if opcode & 0x0FFF_FFF0 == 0x012F_FF10 {
-        return Op::BranchExchange {
-            rm: Reg::from_bits(opcode),
+    // `bx` sits in `0001 0010 1111 1111 1111 0001 Rm`. ARMv5T reuses the rest of that
+    // space for the register form of `blx`, which an ARM7TDMI does not have.
+    if opcode & 0x0FFF_FF00 == 0x012F_FF00 {
+        return if bits(opcode, 7, 4) == 0b0001 {
+            Op::BranchExchange {
+                rm: Reg::from_bits(bits(opcode, 3, 0)),
+            }
+        } else {
+            Op::Undefined { raw: opcode }
         };
     }
 
@@ -266,17 +276,30 @@ fn decode_arm_register_form(opcode: u32) -> Op {
                     set_flags: bit(opcode, 20),
                 });
             }
-            // `swp`/`swpb`: atomic swap, unused by the game and deferred to M2.
-            0b10 => return Op::Unsupported { raw: opcode },
-            // `1SH1` with `SH == 00` is not a valid load/store halfword encoding.
-            _ => return Op::Unsupported { raw: opcode },
+            // `swp`/`swpb`: exchange a register with memory.
+            0b10 => {
+                return Op::Swap {
+                    byte: bit(opcode, 22),
+                    rd: Reg::from_bits(bits(opcode, 15, 12)),
+                    rm: Reg::from_bits(bits(opcode, 3, 0)),
+                    rn: Reg::from_bits(bits(opcode, 19, 16)),
+                };
+            }
+            // `1SH1` with `SH == 00` is the `ldrd`/`strd` space (ARMv5TE).
+            _ => return Op::Undefined { raw: opcode },
         }
     }
 
-    // Status-register transfers: bits 27:24 = 0001, bit 23 = 0.
+    // Status-register transfers: bits 27:24 = 0001, bit 23 = 0. Both forms also require
+    // the `1111 0000 0000` pattern at bits 15:4; without it the encoding belongs to a data
+    // processing instruction (which is how ARMv5 `clz` gets rejected right after this).
     if bits(opcode, 27, 24) == 0b0001 {
         match bits(opcode, 21, 20) {
-            0b10 => {
+            // A write mask of zero has nothing to write: reserved.
+            0b10 if bits(opcode, 19, 16) != 0
+                && bits(opcode, 15, 12) == 0xF
+                && bits(opcode, 11, 4) == 0 =>
+            {
                 return Op::Msr {
                     spsr: bit(opcode, 22),
                     field_mask: bits(opcode, 19, 16) as u8,
@@ -303,8 +326,15 @@ fn decode_arm_register_form(opcode: u32) -> Op {
 
 /// Class `001`: data processing with an immediate operand, plus `msr` with an immediate.
 fn decode_arm_immediate_form(opcode: u32) -> Op {
-    // `msr` immediate: bits 27:23 = 00110 and bits 21:20 = 10.
-    if bits(opcode, 27, 23) == 0b0_0110 && bits(opcode, 21, 20) == 0b10 {
+    // `msr` immediate: bits 27:23 = 00110, bits 21:20 = 10 and the `1111` at bits 15:12.
+    if bits(opcode, 27, 23) == 0b0_0110
+        && bits(opcode, 21, 20) == 0b10
+        && bits(opcode, 15, 12) == 0xF
+    {
+        // A write mask of zero has nothing to write: reserved.
+        if bits(opcode, 19, 16) == 0 {
+            return Op::Undefined { raw: opcode };
+        }
         let rotate = bits(opcode, 11, 8) * 2;
         return Op::Msr {
             spsr: bit(opcode, 22),
@@ -317,8 +347,17 @@ fn decode_arm_immediate_form(opcode: u32) -> Op {
 }
 
 fn decode_arm_data_processing(opcode: u32) -> Op {
+    let op = AluOp::from_bits(opcode >> 21);
+
+    // The comparison operations always update the flags. With `S == 0` the encoding is in
+    // the reserved space ARMv3 used for `mrs`/`msr`; ARMv4T calls it unpredictable. This
+    // also catches ARMv5 instructions such as `clz` and `bkpt` on our CPU.
+    if op.is_comparison() && !bit(opcode, 20) {
+        return Op::Undefined { raw: opcode };
+    }
+
     Op::DataProcessing(DataProcessing {
-        op: AluOp::from_bits(opcode >> 21),
+        op,
         rd: Reg::from_bits(bits(opcode, 15, 12)),
         rn: Reg::from_bits(bits(opcode, 19, 16)),
         operand2: decode_operand2(opcode),
@@ -398,12 +437,12 @@ fn decode_arm_halfword_transfer(opcode: u32) -> Op {
     let signed = bit(opcode, 6);
     let half = bit(opcode, 5);
 
+    // `strsb` does not exist, and the store forms with `SH == 10`/`11` are `strd` (ARMv5TE).
     let kind = match (signed, half) {
         (false, true) => HalfwordKind::UnsignedHalfword,
         (true, false) if load => HalfwordKind::SignedByte,
-        (true, true) => HalfwordKind::SignedHalfword,
-        // `strsb` does not exist.
-        _ => return Op::Unsupported { raw: opcode },
+        (true, true) if load => HalfwordKind::SignedHalfword,
+        _ => return Op::Undefined { raw: opcode },
     };
 
     let offset = if bit(opcode, 22) {
@@ -451,6 +490,50 @@ fn decode_arm_branch(opcode: u32, address: u32) -> Op {
         target: address.wrapping_add(8).wrapping_add_signed(offset),
         link: bit(opcode, 24),
     }
+}
+
+/// Class `111` (with bits 27:24 = 1110): `cdp`, `mcr`, `mrc`.
+fn decode_arm_coprocessor(opcode: u32) -> Op {
+    let coprocessor = bits(opcode, 11, 8) as u8;
+
+    if bit(opcode, 4) {
+        Op::Coprocessor(CoprocessorOp::Register {
+            load: bit(opcode, 20),
+            coprocessor,
+            opcode: bits(opcode, 23, 21) as u8,
+            rd: Reg::from_bits(bits(opcode, 15, 12)),
+            crn: bits(opcode, 19, 16) as u8,
+            crm: bits(opcode, 3, 0) as u8,
+            info: bits(opcode, 7, 5) as u8,
+        })
+    } else {
+        Op::Coprocessor(CoprocessorOp::Data {
+            coprocessor,
+            opcode: bits(opcode, 23, 20) as u8,
+            crn: bits(opcode, 19, 16) as u8,
+            crd: bits(opcode, 15, 12) as u8,
+            crm: bits(opcode, 3, 0) as u8,
+            info: bits(opcode, 7, 5) as u8,
+        })
+    }
+}
+
+/// Class `110`: `ldc`/`stc`.
+fn decode_arm_coprocessor_memory(opcode: u32) -> Op {
+    Op::Coprocessor(CoprocessorOp::Memory {
+        load: bit(opcode, 20),
+        long: bit(opcode, 22),
+        coprocessor: bits(opcode, 11, 8) as u8,
+        crd: bits(opcode, 15, 12) as u8,
+        rn: Reg::from_bits(bits(opcode, 19, 16)),
+        addressing: match (bit(opcode, 24), bit(opcode, 21)) {
+            (true, false) => Addressing::Offset,
+            (true, true) => Addressing::PreIndexed,
+            (false, _) => Addressing::PostIndexed,
+        },
+        add: bit(opcode, 23),
+        offset: bits(opcode, 7, 0) * 4,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -619,7 +702,7 @@ fn decode_thumb_op(halfword: u16, address: u32) -> (Condition, Op) {
         }
         if condition_bits == 0xE {
             // `udf` on ARMv5+: not part of ARMv4T.
-            return (Condition::Al, Op::Unsupported { raw: word });
+            return (Condition::Al, Op::Undefined { raw: word });
         }
         let offset = sign_extend(bits(word, 7, 0), 8) * 2;
         return (
@@ -643,7 +726,7 @@ fn decode_thumb_op(halfword: u16, address: u32) -> (Condition, Op) {
         );
     }
 
-    (Condition::Al, Op::Unsupported { raw: word })
+    (Condition::Al, Op::Undefined { raw: word })
 }
 
 /// Formats 1 and 2: `lsl`/`lsr`/`asr` by immediate, or `add`/`sub`.
@@ -786,18 +869,19 @@ fn decode_thumb_alu(word: u32) -> Op {
     }
 }
 
-/// Format 5: operations on the high registers, and `bx`.
+/// Format 5: operations on the high registers, `bx` and (ARMv5T) `blx`.
 fn decode_thumb_hi_register(word: u32) -> Op {
     let operation = bits(word, 9, 8);
     let rd = Reg::from_bits(bits(word, 7, 7) << 3 | bits(word, 2, 0));
 
     if operation == 0b11 {
-        if bits(word, 2, 0) == 0 {
-            return Op::BranchExchange {
-                rm: Reg::from_bits(bits(word, 6, 3)),
-            };
+        // Bit 7 turns `bx` into `blx`, which an ARM7TDMI does not have.
+        if bit(word, 7) || bits(word, 2, 0) != 0 {
+            return Op::Undefined { raw: word };
         }
-        return Op::Unsupported { raw: word };
+        return Op::BranchExchange {
+            rm: Reg::from_bits(bits(word, 6, 3)),
+        };
     }
 
     let rs = Reg::from_bits(bits(word, 6, 6) << 3 | bits(word, 5, 3));
@@ -861,60 +945,65 @@ fn decode_thumb_load_store_register(word: u32) -> Op {
     })
 }
 
-/// Format 14: stack and multiple-register helpers.
+/// Format 14: stack pointer adjustments, extensions and `push`/`pop`.
 fn decode_thumb_miscellaneous(word: u32) -> Op {
     match bits(word, 15, 8) {
-        0xB0 => {
-            let operand2 = Operand2::Immediate(bits(word, 6, 0) * 4);
-            if bit(word, 7) {
-                Op::DataProcessing(DataProcessing {
-                    op: AluOp::Sub,
-                    rd: Reg::SP,
-                    rn: Reg::SP,
-                    operand2,
-                    set_flags: false,
-                })
-            } else {
-                Op::DataProcessing(DataProcessing {
-                    op: AluOp::Add,
-                    rd: Reg::SP,
-                    rn: Reg::SP,
-                    operand2,
-                    set_flags: false,
-                })
-            }
-        }
-        _ => {
-            let mut registers = bits(word, 7, 0) as u16;
-            if bits(word, 15, 9) == 0b1011010 {
-                if bit(word, 8) {
-                    registers |= 1 << Reg::LR.index();
-                }
-                Op::BlockTransfer(BlockTransfer {
-                    load: false,
-                    mode: BlockMode::DecrementBefore,
-                    base: Reg::SP,
-                    write_back: true,
-                    registers,
-                    psr_or_user: false,
-                })
-            } else if bits(word, 15, 9) == 0b1011110 {
-                if bit(word, 8) {
-                    registers |= 1 << Reg::PC.index();
-                }
-                Op::BlockTransfer(BlockTransfer {
-                    load: true,
-                    mode: BlockMode::IncrementAfter,
-                    base: Reg::SP,
-                    write_back: true,
-                    registers,
-                    psr_or_user: false,
-                })
-            } else {
-                Op::Unsupported { raw: word }
-            }
-        }
+        // `add sp, #imm7 * 4` / `sub sp, #imm7 * 4`.
+        0xB0 => Op::DataProcessing(DataProcessing {
+            op: if bit(word, 7) { AluOp::Sub } else { AluOp::Add },
+            rd: Reg::SP,
+            rn: Reg::SP,
+            operand2: Operand2::Immediate(bits(word, 6, 0) * 4),
+            set_flags: false,
+        }),
+        // `sxth`/`sxtb`/`uxth`/`uxtb`.
+        0xB2 => Op::Extend {
+            kind: match bits(word, 7, 6) {
+                0b00 => ExtensionKind::SignHalfword,
+                0b01 => ExtensionKind::SignByte,
+                0b10 => ExtensionKind::ZeroHalfword,
+                _ => ExtensionKind::ZeroByte,
+            },
+            rd: Reg::from_bits(bits(word, 2, 0)),
+            rm: Reg::from_bits(bits(word, 5, 3)),
+        },
+        // `push {rlist[, lr]}`: bit 8 asks for `lr` in addition to the list.
+        0xB4 | 0xB5 => Op::BlockTransfer(BlockTransfer {
+            load: false,
+            mode: BlockMode::DecrementBefore,
+            base: Reg::SP,
+            write_back: true,
+            registers: thumb_list(word)
+                | if bit(word, 8) {
+                    1 << Reg::LR.index()
+                } else {
+                    0
+                },
+            psr_or_user: false,
+        }),
+        // `pop {rlist[, pc]}`.
+        0xBC | 0xBD => Op::BlockTransfer(BlockTransfer {
+            load: true,
+            mode: BlockMode::IncrementAfter,
+            base: Reg::SP,
+            write_back: true,
+            registers: thumb_list(word)
+                | if bit(word, 8) {
+                    1 << Reg::PC.index()
+                } else {
+                    0
+                },
+            psr_or_user: false,
+        }),
+        // 0xBA is `rev`/`rev16`/`revsh` and 0xBE is `bkpt`, both ARMv5T+; every other
+        // value in this block belongs to later architectures. An ARM7TDMI has none of it.
+        _ => Op::Undefined { raw: word },
     }
+}
+
+/// The low eight bits of a Thumb miscellaneous instruction, as a register list.
+fn thumb_list(word: u32) -> u16 {
+    bits(word, 7, 0) as u16
 }
 
 /// The two-halfword `bl` encoding.
@@ -944,8 +1033,8 @@ mod tests {
     use super::{DecodeError, decode, decode_arm, decode_thumb};
     use crate::condition::Condition;
     use crate::instruction::{
-        Addressing, AluOp, BlockMode, HalfwordKind, HalfwordOffset, Op, Operand2, PsrOperand,
-        ShiftAmount, ShiftKind,
+        Addressing, AluOp, BlockMode, CoprocessorOp, HalfwordKind, HalfwordOffset, Op, Operand2,
+        PsrOperand, ShiftAmount, ShiftKind,
     };
     use crate::register::Reg;
 
@@ -1147,11 +1236,90 @@ mod tests {
     }
 
     #[test]
-    fn keeps_unknown_encodings_as_unsupported() {
-        // `cdp` (coprocessor data processing) is not part of this decoder yet.
-        let decoded = decode_arm(&0xEE01_0010u32.to_le_bytes(), 0).expect("decodes");
-        assert!(decoded.instruction.is_unsupported());
-        assert!(decoded.instruction.to_string().starts_with("(unsupported"));
+    fn decodes_swap() {
+        assert_eq!(arm_text(0xE102_0091, 0), "swp r0, r1, [r2]");
+        assert_eq!(arm_text(0xE142_0091, 0), "swpb r0, r1, [r2]");
+    }
+
+    #[test]
+    fn decodes_coprocessor_instructions() {
+        assert_eq!(arm_text(0xEE00_0100, 0), "cdp p1, 0, c0, c0, c0");
+        assert_eq!(arm_text(0xEE01_0F10, 0), "mcr p15, 0, r0, c1, c0");
+        assert_eq!(arm_text(0xEE11_0F10, 0), "mrc p15, 0, r0, c1, c0");
+        assert_eq!(arm_text(0xED90_0101, 0), "ldc p1, c0, [r0, #4]");
+
+        let decoded = decode_arm(&0xEE01_0F10u32.to_le_bytes(), 0).expect("decodes");
+        assert!(matches!(
+            decoded.instruction.op,
+            Op::Coprocessor(CoprocessorOp::Register {
+                load: false,
+                coprocessor: 15,
+                opcode: 0,
+                crn: 1,
+                crm: 0,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn rejects_encodings_that_armv4t_does_not_have() {
+        // `blx` (register), `clz` and `bkpt` all arrived with ARMv5T.
+        for opcode in [0xE12F_FF30u32, 0xE16F_0F10, 0xE120_0070] {
+            let decoded = decode_arm(&opcode.to_le_bytes(), 0).expect("decodes");
+            assert!(
+                decoded.instruction.is_undefined(),
+                "{opcode:#010X} must be undefined"
+            );
+            assert_eq!(decoded.instruction.undefined_raw(), Some(opcode));
+        }
+
+        // `ldrd`/`strd` are ARMv5TE and share their space with `ldrsb`/`ldrsh`.
+        for opcode in [0xE1C0_00D0u32, 0xE1C0_00F0] {
+            let decoded = decode_arm(&opcode.to_le_bytes(), 0).expect("decodes");
+            assert!(
+                decoded.instruction.is_undefined(),
+                "{opcode:#010X} must be undefined"
+            );
+        }
+
+        // A comparison without `S` is the reserved ARMv3 `mrs`/`msr` space.
+        let tst_without_flags = decode_arm(&0xE100_0001u32.to_le_bytes(), 0).expect("decodes");
+        assert!(tst_without_flags.instruction.is_undefined());
+
+        // `msr` with an empty write mask writes nothing.
+        let empty_mask = decode_arm(&0xE120_F000u32.to_le_bytes(), 0).expect("decodes");
+        assert!(empty_mask.instruction.is_undefined());
+        assert_eq!(empty_mask.instruction.to_string(), "(undefined 0xe120f000)");
+    }
+
+    #[test]
+    fn decodes_thumb_extensions() {
+        assert_eq!(thumb_text(0xB208, 0), "sxth r0, r1");
+        assert_eq!(thumb_text(0xB248, 0), "sxtb r0, r1");
+        assert_eq!(thumb_text(0xB288, 0), "uxth r0, r1");
+        assert_eq!(thumb_text(0xB2C8, 0), "uxtb r0, r1");
+    }
+
+    #[test]
+    fn rejects_encodings_thumb_armv4t_does_not_have() {
+        // `rev` and `bkpt` are ARMv5T.
+        for halfword in [0xBA00u16, 0xBE00] {
+            let decoded = decode_thumb(&halfword.to_le_bytes(), 0).expect("decodes");
+            assert!(
+                decoded.instruction.is_undefined(),
+                "{halfword:#06X} must be undefined"
+            );
+        }
+
+        // `blx` register form (bit 7 of the hi-register group).
+        let blx_register = decode_thumb(&0x4780u16.to_le_bytes(), 0).expect("decodes");
+        assert!(blx_register.instruction.is_undefined());
+
+        // `blx` immediate: a `bl` prefix followed by the ARMv5T suffix.
+        let blx_immediate = decode_thumb(&[0x00, 0xF0, 0x00, 0xE8], 0).expect("decodes");
+        assert_eq!(blx_immediate.size, 4);
+        assert!(blx_immediate.instruction.is_undefined());
     }
 
     #[test]

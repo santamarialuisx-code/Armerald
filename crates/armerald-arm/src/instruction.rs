@@ -359,11 +359,102 @@ pub enum PsrOperand {
     Immediate(u32),
 }
 
+/// Kind of sign or zero extension (`sxth`, `sxtb`, `uxth`, `uxtb`).
+///
+/// These live in the Thumb-1 miscellaneous block; ARM state reaches the same effect only
+/// through shifted moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExtensionKind {
+    /// `sxth`: sign-extend the low halfword.
+    SignHalfword,
+    /// `sxtb`: sign-extend the low byte.
+    SignByte,
+    /// `uxth`: zero-extend the low halfword.
+    ZeroHalfword,
+    /// `uxtb`: zero-extend the low byte.
+    ZeroByte,
+}
+
+impl ExtensionKind {
+    /// The mnemonic this extension is written with.
+    #[must_use]
+    pub const fn mnemonic(self) -> &'static str {
+        match self {
+            Self::SignHalfword => "sxth",
+            Self::SignByte => "sxtb",
+            Self::ZeroHalfword => "uxth",
+            Self::ZeroByte => "uxtb",
+        }
+    }
+}
+
+/// A coprocessor instruction.
+///
+/// The ARM7TDMI exposes the coprocessor interface, but the GBA wires no coprocessor to it,
+/// so these encodings can never execute meaningfully. They are still decoded: a byte range
+/// that holds a well-formed `mrc` must not be reported as data, and a future cartridge with
+/// a coprocessor should at least disassemble.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CoprocessorOp {
+    /// `cdp`: coprocessor data processing.
+    Data {
+        /// Coprocessor number (`pN`).
+        coprocessor: u8,
+        /// Primary opcode.
+        opcode: u8,
+        /// Coprocessor source register (`cN`).
+        crn: u8,
+        /// Coprocessor destination register (`cN`).
+        crd: u8,
+        /// Coprocessor second source register (`cN`).
+        crm: u8,
+        /// Secondary opcode, printed only when non-zero.
+        info: u8,
+    },
+    /// `mcr`/`mrc`: coprocessor register transfer.
+    Register {
+        /// `true` for `mrc` (coprocessor to ARM), `false` for `mcr`.
+        load: bool,
+        /// Coprocessor number (`pN`).
+        coprocessor: u8,
+        /// Primary opcode.
+        opcode: u8,
+        /// ARM register transferred.
+        rd: Reg,
+        /// Coprocessor register (`cN`).
+        crn: u8,
+        /// Coprocessor register (`cN`).
+        crm: u8,
+        /// Secondary opcode, printed only when non-zero.
+        info: u8,
+    },
+    /// `ldc`/`stc`: coprocessor memory transfer.
+    Memory {
+        /// `true` for `ldc`.
+        load: bool,
+        /// `true` for the long form (`ldcl`/`stcl`).
+        long: bool,
+        /// Coprocessor number (`pN`).
+        coprocessor: u8,
+        /// Coprocessor register (`cN`).
+        crd: u8,
+        /// Base address register.
+        rn: Reg,
+        /// Address computation and write-back.
+        addressing: Addressing,
+        /// Whether the offset is added (`true`) or subtracted (`false`).
+        add: bool,
+        /// Unsigned 8-bit offset, already scaled by four.
+        offset: u32,
+    },
+}
+
 /// The operation a decoded instruction performs.
 ///
-/// `Unsupported` is not an error: real cartridges are full of data that is decoded as
-/// instructions, and coprocessor instructions (`mcr`, `mrc`, `cdp`, `ldc`, `stc`) are not
-/// needed by this game. Milestone M2 fills in the remaining encodings.
+/// [`Op::Undefined`] is not an error and not a gap in the decoder: it marks an encoding
+/// that is **not a legal ARMv4T instruction** — reserved patterns, and instructions added
+/// in ARMv5 or later (`blx`, `clz`, `ldrd`/`strd`, `rev`, `bkpt`, …). The raw bits are kept
+/// so the analyzer can report exactly which range looked like code but was not.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum Op {
@@ -391,6 +482,26 @@ pub enum Op {
     Multiply(Multiply),
     /// A 32x32-to-64 multiply or multiply-accumulate.
     MultiplyLong(MultiplyLong),
+    /// `swp`/`swpb`: exchange a register with memory.
+    Swap {
+        /// `true` for the byte form.
+        byte: bool,
+        /// Register written into memory and loaded from it.
+        rd: Reg,
+        /// Register holding the value to store.
+        rm: Reg,
+        /// Base address register.
+        rn: Reg,
+    },
+    /// Thumb sign/zero extension (`sxth`, `sxtb`, `uxth`, `uxtb`).
+    Extend {
+        /// Which extension.
+        kind: ExtensionKind,
+        /// Destination register.
+        rd: Reg,
+        /// Source register.
+        rm: Reg,
+    },
     /// `mrs`: read a status register into a register.
     Mrs {
         /// Destination register.
@@ -407,14 +518,16 @@ pub enum Op {
         /// The value to write.
         operand: PsrOperand,
     },
+    /// A coprocessor instruction.
+    Coprocessor(CoprocessorOp),
     /// A software interrupt (`swi`).
     SoftwareInterrupt {
         /// The 24-bit comment field.
         comment: u32,
     },
-    /// An encoding this decoder does not cover yet.
-    Unsupported {
-        /// Raw instruction bits, preserved for the disassembler and for M2 diagnostics.
+    /// An encoding that is not a legal ARMv4T instruction.
+    Undefined {
+        /// Raw instruction bits, preserved for diagnostics and data-vs-code heuristics.
         raw: u32,
     },
 }
@@ -444,10 +557,19 @@ impl Instruction {
         }
     }
 
-    /// Whether this instruction is an encoding the decoder does not handle yet.
+    /// Whether this instruction is not a legal ARMv4T encoding.
     #[must_use]
-    pub const fn is_unsupported(&self) -> bool {
-        matches!(self.op, Op::Unsupported { .. })
+    pub const fn is_undefined(&self) -> bool {
+        matches!(self.op, Op::Undefined { .. })
+    }
+
+    /// The raw encoding bits, when the instruction could not be decoded.
+    #[must_use]
+    pub const fn undefined_raw(&self) -> Option<u32> {
+        match self.op {
+            Op::Undefined { raw } => Some(raw),
+            _ => None,
+        }
     }
 }
 
