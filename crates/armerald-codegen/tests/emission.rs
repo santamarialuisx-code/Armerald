@@ -201,6 +201,65 @@ fn a_conditional_return_keeps_both_control_flow_edges() {
 }
 
 #[test]
+fn split_thumb_mov_pc_tables_enter_the_block_dispatcher() {
+    // Entry (ARM) switches to a Thumb dispatcher that loads a table entry and does
+    // `mov pc, r0`. The table stores even Thumb case addresses, one of them halfword
+    // aligned; all of them must be emitted and reachable through DISPATCH_BLOCKS.
+    let mut image = image();
+    put_word(&mut image, 0x0800_0204, 0xE28F_0001); // add r0, pc, #1
+    put_word(&mut image, 0x0800_0208, 0xE12F_FF10); // bx r0
+    for (offset, halfword) in [
+        0x4905, // ldr r1, [pc, #0x14] -> literal at 0x08000224
+        0x0080, // lsls r0, r0, #2
+        0x1840, // adds r0, r0, r1
+        0x6800, // ldr r0, [r0]
+        0x4687, // mov pc, r0
+        0x46C0, // padding
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        put_halfword(&mut image, 0x0800_020C + offset as u32 * 2, halfword);
+    }
+    put_word(&mut image, 0x0800_0224, 0x0800_022C); // literal: table base
+    for (index, target) in [0x0800_0238u32, 0x0800_023E, 0x0800_0244]
+        .into_iter()
+        .enumerate()
+    {
+        put_word(&mut image, 0x0800_022C + index as u32 * 4, target);
+    }
+    for (base, branch) in [
+        (0x0800_0238u32, 0xE008u16),
+        (0x0800_023E, 0xE005),
+        (0x0800_0244, 0xE002),
+    ] {
+        put_halfword(&mut image, base, 0x18D0); // adds r0, r2, r3
+        put_halfword(&mut image, base + 2, 0x7800); // ldrb r0, [r0]
+        put_halfword(&mut image, base + 4, branch);
+    }
+    for offset in 0..3 {
+        put_halfword(&mut image, 0x0800_024A + offset * 2, 0x46C0);
+    }
+    for (offset, halfword) in [0xBC30u16, 0xBC02, 0x4708].into_iter().enumerate() {
+        put_halfword(&mut image, 0x0800_0250 + offset as u32 * 2, halfword);
+    }
+
+    let module = emit(&image, &CodegenOptions::default());
+    for target in [0x0800_0238u32, 0x0800_023E, 0x0800_0244] {
+        assert!(
+            module.source.contains(&format!("{target:#010X}u32")),
+            "dispatch table is missing {target:#010X}"
+        );
+        assert!(
+            module
+                .source
+                .contains(&format!("pub fn f_sub_{target:08X}")),
+            "function for {target:#010X} was not emitted"
+        );
+    }
+}
+
+#[test]
 fn emission_is_deterministic() {
     let mut image = image();
     put_word(&mut image, 0x0800_0204, 0xE3A0_0001);
