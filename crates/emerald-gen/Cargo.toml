@@ -1,0 +1,10 @@
+[package]
+name = "emerald-gen"
+description = "Recompiled game crate: build.rs drives the recompiler, OUT_DIR holds the Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
