@@ -76,9 +76,9 @@ cargo test -p armerald-arm --test real_images -- --nocapture
 — and asserts the graph, the byte classification, the unresolved list and the JSON schema.
 The cases are: entry discovery and full byte accounting, both sides of a conditional branch,
 literal pools as data, interworking through `bx`, an unknown indirect jump, an ARM branch
-jump table, undefined encodings, IRQ handler installation, `CpuFastSet` copies, overlay
-application and name collisions, determinism and schema, the markdown report, and the block
-bound.
+jump table, a split Thumb `mov pc` table with even and halfword-aligned case targets, undefined
+encodings, IRQ handler installation, `CpuFastSet` copies, overlay application and name
+collisions, determinism and schema, the markdown report, and the block bound.
 
 The real cartridge is covered by two layers. The automated one skips with a note when no
 dump is available (so CI is a no-op):
@@ -113,7 +113,7 @@ Two layers, because lowering bugs and runtime bugs look different:
   arithmetic, the two edges of a conditional return, deterministic output, the ROM hash check
   and a faulting entry. It needs no cartridge and runs in milliseconds.
 * `crates/emerald-gen/tests/boot.rs` is the M4 acceptance run. `emerald-gen`'s build script
-  analyses the dump, applies `symbols.toml` and compiles a ~27 MB generated module as part of
+  analyses the dump, applies `symbols.toml` and compiles a ~44 MB generated module as part of
   the crate; the test then executes it from `0x08000204` with a breakpoint on the second
   entry into the game's `WaitForVBlank` (the first completed VBlank-synchronised main-loop
   iteration). It asserts that every executed block is in `DISPATCH_BLOCKS`, that no indirect

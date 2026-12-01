@@ -27,12 +27,13 @@ DMA, interrupts, Flash save, real-time clock).
 
 M0–M4 are done: every crate exists, `rom-info` and `disasm` work against the real
 cartridge, the ARMv4T decoder is complete (undecodable encodings are reported as
-`undefined`, never guessed), `armerald analyze` discovers 4 527 functions and writes
-`symbols.json` plus a coverage report that lists every destination it could not resolve, and
-`emerald-gen` recompiles the whole image into a 27 MB Rust module that boots from the
-cartridge entry point to the first VBlank-synchronised main-loop iteration (221 771 block
-entries, 1 335 882 instructions, 35 BIOS calls, 8 interrupts, 0 faults, 0 unresolved
-destinations). The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+`undefined`, never guessed), `armerald analyze` discovers 8 083 functions (including the
+split Thumb `mov pc` tables) and writes `symbols.json` plus a coverage report that lists
+every destination it could not resolve, and `emerald-gen` recompiles the whole image into a
+44 MiB Rust module that boots from the cartridge entry point to the first
+VBlank-synchronised main-loop iteration (221 771 block entries, 1 335 882 instructions,
+35 BIOS calls, 8 interrupts, 0 faults, 0 unresolved destinations in the executed trace).
+The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Requirements
 
@@ -98,10 +99,10 @@ destinations). The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md)
    ```
 
    ```text
-   functions    4 527 (18 ARM, 4 509 Thumb)
-   instructions 156 633
-   coverage     code 336 318 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 232 B
-   unresolved   5 265 destinations
+   functions    8 083 (20 ARM, 8 063 Thumb)
+   instructions 264 638
+   coverage     code 569 253 B (3.39 %) · data 91 161 B (0.54 %) · copied 0 B · suspect 2 B · unknown 16 116 800 B
+   unresolved   8 293 destinations
    symbols      overlay 'symbols.toml' applied
    wrote        gen/symbols.json
                 gen/coverage.md
@@ -119,11 +120,17 @@ destinations). The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md)
    ```
 
    ```text
-   generated     gen/generated.rs (25.9 MiB)
-   module        4 527 functions · 22 068 basic blocks · 156 633 instructions
-   folded        10 561 PC-relative loads
-   symbols       overlay 'symbols.toml' applied
+   functions    8 083 (37 880 basic blocks, 264 638 instructions)
+   emission     45 795 016 bytes (18 675 pc-relative loads folded)
+   symbols      overlay 'symbols.toml' applied
+   analysis     8 293 unresolved destinations
+   wrote        gen/generated.rs
    ```
+
+   The split Thumb `mov pc` tables the analyzer used to reject are now expanded, including
+   even and halfword-aligned Thumb entries; all of their targets are in `DISPATCH_BLOCKS`.
+   The unresolved count lists dynamic callback sites (function pointers loaded from RAM), not
+   a measure of how much code is interpreted at run time.
    `emerald-gen` runs the same pipeline from its `build.rs`; `cargo test -p emerald-gen
    --test boot -- --nocapture` executes the result from the entry point until the first
    completed VBlank iteration (see `docs/ROADMAP.md` M4 for the measured trace).
