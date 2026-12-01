@@ -5,10 +5,9 @@
 //! [`Instruction`] tree that the analyzer and the code generator can consume, and it can
 //! render that tree back to assembly text for humans and for golden snapshots.
 //!
-//! Phase 1 covers the encodings needed to walk real code (data processing, branches,
-//! `bx`, single/halfword/block transfers, multiplies, status-register transfers). Every
-//! other encoding decodes to [`Op::Unsupported`] with its raw bits preserved rather than
-//! to a wrong instruction; milestone M2 completes the coverage.
+//! The decoder covers the whole ARMv4T instruction set, ARM and Thumb-1. Encodings that
+//! are not legal ARMv4T — reserved patterns and everything ARMv5 or later added — decode
+//! to [`Op::Undefined`] with their raw bits preserved rather than to a wrong instruction.
 //!
 //! ```
 //! use armerald_arm::decode_arm;
@@ -30,8 +29,8 @@ mod format;
 pub use condition::Condition;
 pub use decode::{DecodeError, Decoded, Mode, decode, decode_arm, decode_thumb};
 pub use instruction::{
-    Addressing, AluOp, BlockMode, BlockTransfer, DataProcessing, HalfwordKind, HalfwordOffset,
-    HalfwordTransfer, Instruction, Multiply, MultiplyLong, Op, Operand2, PsrOperand, Shift,
-    ShiftAmount, ShiftKind, SingleTransfer,
+    Addressing, AluOp, BlockMode, BlockTransfer, CoprocessorOp, DataProcessing, ExtensionKind,
+    HalfwordKind, HalfwordOffset, HalfwordTransfer, Instruction, Multiply, MultiplyLong, Op,
+    Operand2, PsrOperand, Shift, ShiftAmount, ShiftKind, SingleTransfer,
 };
 pub use register::Reg;

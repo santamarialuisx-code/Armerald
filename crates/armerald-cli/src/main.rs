@@ -37,6 +37,25 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
             addr,
             count,
         } => commands::disasm::run(rom, (*mode).into(), *addr, *count),
+        Command::Analyze {
+            rom,
+            out,
+            symbols,
+            no_symbols,
+            no_pointer_tables,
+            no_literal_pointers,
+            no_jump_tables,
+            max_blocks_per_root,
+        } => commands::analyze::run(&commands::analyze::Options {
+            rom,
+            out,
+            symbols: symbols.as_deref(),
+            no_symbols: *no_symbols,
+            no_pointer_tables: *no_pointer_tables,
+            no_literal_pointers: *no_literal_pointers,
+            no_jump_tables: *no_jump_tables,
+            max_blocks_per_root: *max_blocks_per_root,
+        }),
     }
 }
 

@@ -9,7 +9,9 @@ answers a different question.
 | Unit tests | Does this encoding decode to the documented instruction? | `#[cfg(test)]` in every crate |
 | Golden snapshots | Did the *text* of any instruction change? | `crates/armerald-arm/tests/snapshots/` |
 | Real cartridge scan | Does the decoder survive 64 KiB of real code and data without panicking? | `crates/armerald-arm/tests/real_images.rs` |
-| Public test ROMs | Does the decoder survive *other people's* code? | same file, `test-roms/` |
+| Analyzer graph | Does recursive descent find the right functions, resolve the right edges and classify data? | `crates/armerald-analyze/tests/analysis.rs` |
+| Analyzer determinism | Is `symbols.json` byte-identical across runs? | same file |
+| Public test ROMs | Does the decoder survive *other people's* code? | `crates/armerald-arm/tests/real_images.rs`, `test-roms/` |
 | Differential runs (M5+) | Does the emulated machine match a reference emulator? | planned |
 | Determinism | Same input, same frame hash? | planned |
 
@@ -60,10 +62,32 @@ cargo test -p armerald-arm --test real_images -- --nocapture
   This is the M2 acceptance criterion (no panic, no crash on data).
   Measured on the Spanish dump: **ARM 16 384 instructions / 11.7 % undefined**, **Thumb
   31 582 instructions / 0.6 % undefined** — the ARM number is high because a flat walk
-  decodes literal pools and packed data as if they were code, which is exactly what the
-  analyzer (M3) has to sort out.
+  decodes literal pools and packed data as if they were code, which is exactly what M3's
+  reachability-first pass sorts out.
 * `entry_point_matches_the_documented_dump` asserts the eight instructions at `0x08000204`
   against `docs/ROM.md`, so the dossier and the decoder cannot drift apart.
+
+## The analyzer
+
+`crates/armerald-analyze/tests/analysis.rs` builds 32 KiB synthetic cartridges byte by byte
+— a valid header, hand-encoded instructions, and the literal pools or tables the test needs
+— and asserts the graph, the byte classification, the unresolved list and the JSON schema.
+The cases are: entry discovery and full byte accounting, both sides of a conditional branch,
+literal pools as data, interworking through `bx`, an unknown indirect jump, an ARM branch
+jump table, undefined encodings, IRQ handler installation, `CpuFastSet` copies, overlay
+application and name collisions, determinism and schema, the markdown report, and the block
+bound.
+
+The acceptance run uses the real cartridge and is not part of `cargo test` (it needs the
+image and writes `gen/`):
+
+```powershell
+cargo run -p armerald-cli -- analyze "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+# rerun and compare hashes to prove determinism:
+Get-FileHash gen/symbols.json -Algorithm SHA256
+```
+
+The measured transcript is recorded in `docs/ROADMAP.md` (M3).
 
 ## Public test ROMs
 

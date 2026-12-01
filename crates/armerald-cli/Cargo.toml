@@ -13,6 +13,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+armerald-analyze.workspace = true
 armerald-arm.workspace = true
 armerald-core.workspace = true
 clap.workspace = true

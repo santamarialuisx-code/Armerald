@@ -27,8 +27,12 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 name = "armerald-analyze"
 version = "0.1.0"
 dependencies = [
+ "armerald-arm",
+ "armerald-core",
  "serde",
  "serde_json",
+ "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -43,6 +47,7 @@ name = "armerald-cli"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "armerald-analyze",
  "armerald-arm",
  "armerald-core",
  "clap",
