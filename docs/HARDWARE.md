@@ -94,7 +94,9 @@ Sources: VBlank, HBlank, VCount, timer 0–3, serial, DMA 0–3, keypad, cartrid
 The BIOS IRQ stub saves `r0–r3`, `r12`, `lr`, reads `IE & IF`, and (after the `bios_irq`
 offset word) branches to the RAM handler. A recompiled game that installs a handler at
 `0x03007FFC` therefore needs the runtime to model the dispatcher faithfully — jumping to the
-right address with the right `SPSR`/mode is what makes `Halt`/`IntrWait` work.
+right address with the right `SPSR`/mode is what makes `Halt`/`IntrWait` work. An interrupt is
+taken only when `IME` is set, `IE & IF` is non-zero **and** the `CPSR.I` mask is clear; the
+masked case is a real state games enter around critical sections.
 
 ---
 
@@ -190,9 +192,31 @@ the `swi` instruction, so `armerald-rt` implements the subset the game uses:
 
 `SoftReset` (0x00), `RegisterRamReset` (0x01), `Halt` (0x02), `Stop` (0x03),
 `IntrWait` (0x04), `VBlankIntrWait` (0x05), `Div` (0x06), `DivArm` (0x07), `Sqrt` (0x08),
-`CpuSet` (0x0B), `CpuFastSet` (0x0C), `GetBiosChecksum` (0x0D), `BgAffineSet` (0x0E),
-`ObjAffineSet` (0x0F), `BitUnPack` (0x10), `LZ77UnCompWram` (0x11),
-`LZ77UnCompVram` (0x12), `RLUnCompWram` (0x14), `RLUnCompVram` (0x15), `SoundBias` (0x19).
+`ArcTan`/`ArcTan2` (0x09/0x0A), `CpuSet` (0x0B), `CpuFastSet` (0x0C),
+`GetBiosChecksum` (0x0D), `BgAffineSet` (0x0E), `ObjAffineSet` (0x0F), `BitUnPack` (0x10),
+`LZ77UnCompWram` (0x11), `LZ77UnCompVram` (0x12), `HuffUnComp` (0x13),
+`RLUnCompWram` (0x14), `RLUnCompVram` (0x15), `Diff8bitUnFilterWram` (0x16),
+`Diff8bitUnFilterVram` (0x17), `Diff16bitUnFilter` (0x18), `SoundBias` (0x19), and the
+sound-driver SWIs as no-ops (0x1A–0x1F).
 
-`Halt` and `IntrWait` are the ones to implement first: the game reaches its first VBlank
-through them, and a wrong implementation hangs the console immediately.
+Two format details matter and were fixed while booting the real image (they match GBATEK,
+whose prose is easy to invert):
+
+* **LZ77** flag bytes are consumed **most significant bit first**; a **zero** flag bit means
+  one literal byte, a **one** bit means a run of `(first >> 4) + 3` bytes copied from
+  `output - (raw12 + 1)`. The displacement is stored biased by one.
+* **RL** uses one flag byte per run: bits 0–6 are the length (literal length − 1, run
+  length − 3) and bit 7 selects literal (0) or repeated byte (1). The BIOS pads the
+  destination to a four-byte boundary with zeroes.
+* **BitUnPack** consumes source units from the **least significant** end of each source byte
+  (not the most significant end), and adds the info block's offset to non-zero units, or to
+  all units when bit 31 of the offset word is set.
+* **Huffman** stores `(tree table bytes − 1) / 2` in the byte after the header, then the tree
+  table, then the bitstream. Bits are MSB-first; four-bit units are packed into 32-bit words
+  low nibble first. The tree nodes are forward offsets with separate left/right terminal
+  flags.
+
+`Halt` and `IntrWait` are the ones to implement first: a wrong implementation hangs the
+console immediately. On this cartridge, however, the startup path and the main loop do not
+use them — they poll a VBlank flag set by the game's own IRQ handler, so the boot acceptance
+run measures that handshake instead (see `docs/ROADMAP.md`, M4).

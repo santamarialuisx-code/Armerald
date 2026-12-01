@@ -56,6 +56,23 @@ fn run(cli: &Cli) -> anyhow::Result<()> {
             no_jump_tables: *no_jump_tables,
             max_blocks_per_root: *max_blocks_per_root,
         }),
+        Command::Emit {
+            rom,
+            out,
+            symbols,
+            no_symbols,
+            no_fold_pools,
+            no_jump_tables,
+            deny_interpreter_fallback,
+        } => commands::emit::run(&commands::emit::Options {
+            rom,
+            out,
+            symbols: symbols.as_deref(),
+            no_symbols: *no_symbols,
+            no_fold_pools: *no_fold_pools,
+            no_jump_tables: *no_jump_tables,
+            deny_interpreter_fallback: *deny_interpreter_fallback,
+        }),
     }
 }
 

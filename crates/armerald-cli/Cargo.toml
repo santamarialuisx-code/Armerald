@@ -15,6 +15,7 @@ path = "src/main.rs"
 anyhow.workspace = true
 armerald-analyze.workspace = true
 armerald-arm.workspace = true
+armerald-codegen.workspace = true
 armerald-core.workspace = true
 clap.workspace = true
 serde.workspace = true

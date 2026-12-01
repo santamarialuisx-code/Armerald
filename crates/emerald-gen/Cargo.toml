@@ -8,3 +8,11 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+armerald-core.workspace = true
+armerald-rt.workspace = true
+thiserror.workspace = true
+
+[build-dependencies]
+armerald-analyze.workspace = true
+armerald-codegen.workspace = true
+armerald-core.workspace = true

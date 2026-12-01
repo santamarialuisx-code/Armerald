@@ -14,7 +14,9 @@ authors = ["Armerald contributors"]
 armerald-core = { path = "crates/armerald-core", version = "0.1.0" }
 armerald-arm = { path = "crates/armerald-arm", version = "0.1.0" }
 armerald-analyze = { path = "crates/armerald-analyze", version = "0.1.0" }
+armerald-codegen = { path = "crates/armerald-codegen", version = "0.1.0" }
 armerald-hw = { path = "crates/armerald-hw", version = "0.1.0" }
+armerald-rt = { path = "crates/armerald-rt", version = "0.1.0" }
 
 # --- external crates, pinned to exact versions -----------------------------
 anyhow = "=1.0.105"

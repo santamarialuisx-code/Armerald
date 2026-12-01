@@ -1,24 +1,47 @@
 //! Hardware runtime: the GBA that the recompiled code runs on.
 //!
-//! This crate is one of the two allowed to contain `unsafe` (the other is `armerald-hw`),
-//! because modelling memory between recompiled code and the PPU/DMA engines eventually
-//! needs it. Every `unsafe` block must carry a `// SAFETY:` comment, and the safe API on
-//! top must be sound for callers that hold a `&mut Runtime`.
+//! The crate models the parts of the machine the cartridge actually touches: the register
+//! file and status registers ([`Cpu`]), the memory bus and its I/O window ([`Bus`]), and the
+//! BIOS calls the game reaches through `swi` (high-level emulated).
 //!
-//! Phase 1 scope: skeleton only. The first piece to land is `Halt`/`IntrWait` semantics
-//! (milestone M5): if those are wrong, the game hangs on the first VBlank and nothing else
-//! matters.
+//! M4 scope is the startup path — enough machine to run the cartridge from its entry point
+//! through boot and the first VBlank-synchronised main-loop iteration. The PPU, APU,
+//! per-scanline interrupt dispatch and the Flash/RTC state machines are M5/M6 work; what
+//! exists here is honest about that split.
+//!
+//! This crate is allowed to contain `unsafe`, like `armerald-hw`; it currently contains
+//! none. Every future block must carry a `// SAFETY:` comment, and the safe API on top must
+//! stay sound for callers that hold a `&mut Runtime`.
 //!
 //! ```
-//! use armerald_rt::{Runtime, RuntimeConfig};
+//! use armerald_rt::{Cpu, Stop};
 //!
-//! let runtime = Runtime::boot(RuntimeConfig::default());
-//! assert!(runtime.config().blank_save);
+//! let mut cpu = Cpu::new(vec![0u8; 0x10000]);
+//! cpu.pc = 0x0800_0000;
+//! assert!(cpu.advance(1).is_ok());
+//! assert!(!Stop::Fault { address: 0, reason: "x" }.is_halt());
 //! ```
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
-use armerald_hw::Region;
+mod bios;
+mod bus;
+mod cpu;
+mod flags;
+mod interpreter;
+mod stop;
+
+pub use bus::Bus;
+pub use cpu::{
+    Cpu, IRQ_RETURN_SENTINEL, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_USER, Stats, Step, Trace,
+};
+pub use flags::{
+    ASR, LSL, LSR, N, ROR, RRX, V, Z, add_with_carry, condition_holds, shift, sub_with_carry,
+};
+pub use interpreter::InterpretOutcome;
+pub use stop::Stop;
+
+pub use armerald_hw::Region;
 
 /// Which hardware region an address belongs to, if any.
 ///
@@ -54,6 +77,8 @@ impl Default for RuntimeConfig {
 }
 
 /// The hardware model the recompiled game code talks to.
+///
+/// M4 exposes the CPU and the bus directly; the frame loop, PPU and audio arrive with M5.
 #[derive(Debug)]
 pub struct Runtime {
     config: RuntimeConfig,
@@ -61,9 +86,6 @@ pub struct Runtime {
 
 impl Runtime {
     /// Creates a runtime with the given configuration.
-    ///
-    /// Booting the BIOS, mapping the cartridge and starting the PPU arrive with milestone
-    /// M5.
     #[must_use]
     pub fn boot(config: RuntimeConfig) -> Self {
         tracing::debug!(?config, "runtime created");
@@ -88,7 +110,7 @@ impl Runtime {
 
 #[cfg(test)]
 mod tests {
-    use super::{Runtime, RuntimeConfig, classify};
+    use super::{Cpu, Runtime, RuntimeConfig, classify};
     use armerald_hw::Region;
 
     #[test]
@@ -117,5 +139,13 @@ mod tests {
         assert!(!runtime.config().blank_save);
         assert_eq!(runtime.config().rtc_seed_unix, 1_767_225_600);
         assert!(runtime.config().trap_on_interpreter_fallback);
+    }
+
+    #[test]
+    fn a_cpu_can_be_created_around_an_image() {
+        let cpu = Cpu::new(vec![0u8; 0x10000]);
+        assert_eq!(cpu.pc, 0);
+        assert_eq!(cpu.stats.blocks, 0);
+        assert!(cpu.trace().is_none());
     }
 }

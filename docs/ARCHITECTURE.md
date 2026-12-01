@@ -49,11 +49,11 @@ it without breaking anything.
 | `armerald-core` | Loads the image, validates size/header/checksum, exposes SHA-1, header fields, cartridge↔offset mapping and the save-media detection by library signature. Knows nothing about hardware. | M1 (done) |
 | `armerald-arm` | ARMv4T decoder (ARM + Thumb-1) producing a typed instruction tree, plus assembly text rendering. Knows nothing about memory. | M1 skeleton, M2 complete |
 | `armerald-analyze` | Recursive-descent control-flow analysis, function discovery, jump tables, ARM/Thumb interworking, data-vs-code classification, coverage report, and the `symbols.toml` overlay. | M3 (done) |
-| `armerald-codegen` | Emits Rust functions from the analyzed graph: basic blocks, direct calls, dispatch tables, literal-pool folding. | M4 |
+| `armerald-codegen` | Emits Rust functions from the analyzed graph: basic blocks, direct calls, dispatch tables, literal-pool folding. | M4 (done) |
 | `armerald-hw` | Dictionary of hardware facts: memory map and register addresses. No state, no `unsafe`. | M5 |
-| `armerald-rt` | The machine itself: bus with wait states, PPU, APU, DMA, timers, IRQ controller, BIOS HLE, Flash 1 MiB save, SII real-time clock. | M5 |
+| `armerald-rt` | The machine itself: bus with wait states, DMA, timers, IRQ controller, BIOS HLE, CPU banks; PPU/APU/save follow in M5. | M4–M5 |
 | `armerald-player` | Native frontend: `winit` window, framebuffer presentation, `cpal` audio, gamepad/keyboard input, frame loop, save states. | M5–M7 |
-| `emerald-gen` | The game crate. Its `build.rs` drives the recompiler and writes the generated module into `OUT_DIR`; the crate `include!`s it. | M4 |
+| `emerald-gen` | The game crate. Its `build.rs` drives the recompiler and writes the generated module into `OUT_DIR`; the crate `include!`s it. | M4 (done) |
 | `armerald-cli` | The `armerald` binary: `rom-info`, `disasm`, `analyze`, and later `emit`, `build`, `run`. | M1, M3 (done) |
 
 The dependency arrows only point "downwards": no library crate ever depends on the CLI, and
@@ -81,9 +81,10 @@ ROM → loader → decoder → analyzer → codegen → emerald-gen → armerald
    could not resolve statically. §2.1 describes the pass in detail.
 4. **Emit.** The code generator turns each function into Rust: one `fn` per detected
    function, `match`/`loop` per basic block, direct calls where the target is known, table
-   dispatch elsewhere.
+   dispatch elsewhere. §2.2 describes the emitted ABI and the fallback.
 5. **Compile.** `emerald-gen`'s build script recompiles into `OUT_DIR/generated.rs` (cache
-   keyed by ROM SHA-1) and the crate compiles it as ordinary Rust.
+   keyed by code-generator version + ROM SHA-1 + options) and the crate compiles it as
+   ordinary Rust. A checkout without a dump gets a placeholder module instead.
 6. **Run.** `armerald-player` drives `armerald-rt`, which owns the frame loop, the PPU and
    every peripheral the game touches.
 
@@ -122,6 +123,52 @@ reproducible and cacheable.
   distribution, unresolved destinations, copy sites and warnings; `coverage.md` is the
   human rendering. Every collection is sorted, so the output is byte-identical across runs.
 
+### 2.2 The code generation pass
+
+The emitter is a pure function of the analysis plus the ROM bytes, so the generated source is
+reproducible and cacheable.
+
+* **Function ABI.** `fn f_<name>(cpu: &mut Cpu) -> Result<(), Stop>`. All architectural state
+  (registers, `cpsr`, the banked `sp`/`lr`/`spsr`, the bus) lives in `Cpu`; the generated
+  function receives a mutable borrow and returns `Ok` for a normal return or `Err` for a stop
+  (Halt, unresolved destination, budget, breakpoint, fault). The generator emits
+  `advance(n)` at the top of every basic block: that accounts for `n` instructions, ticks the
+  bus and timers, raises interrupt lines and takes a pending IRQ before the block runs.
+* **Control flow.** Each function has a `'dispatch: loop { match cpu.pc { ... } }` with one
+  arm per basic block. Fall-through sets `cpu.pc` and continues the loop; a direct call
+  stores the return address in `r14` and calls the target function; a known tail call is
+  `return f_target(cpu)`; a return is `return Ok(())`. A conditional terminator becomes an
+  `if cpu.cond(code)` around the taken edge, with the fall-through below it.
+* **Instructions.** Every ARMv4T operation lowers to Rust expressions over `cpu.regs`,
+  `cpu.cpsr` and the flag helpers (`add_with_carry`, `sub_with_carry`, `shift`,
+  `condition_holds`). Loads/stores go through `cpu.read*/write*`, which model unaligned
+  rotation and the EWRAM/IWRAM mirrors. `mrs`/`msr` use the banked `spsr` helpers.
+* **Static data.** A PC-relative `ldr` whose pool word is known becomes a constant
+  assignment; the pool bytes themselves are never emitted as code. The two resolved jump
+  tables become a bounds-checked `match` with one arm per entry.
+* **Dispatch across blocks.** `DISPATCH_BLOCKS` maps all 22 068 block starts to their owner
+  function. `dispatch(cpu, target, thumb)` normalises bit 0 (interworking), looks the block
+  up, sets `cpu.pc` and calls the owner. `RETURN_ADDRESSES` holds every `bl` return site, so
+  an interpreted `bx lr`/`pop {pc}` can resume a generated caller instead of being treated
+  as an unknown destination. Anything else goes to the interpreter.
+* **Interpreter fallback.** `Cpu::interpret` executes ARMv4T/Thumb-1 directly with its own
+  call stack. It exists for three cases: RAM blobs copied at runtime, destinations the
+  analyser could not resolve, and the IWRAM copy of the interrupt dispatcher. It returns
+  `Return` or `Jump { address, thumb }`; the generated dispatcher then decides whether the
+  jump lands in recompiled code, on a return address, or back in the interpreter. Every
+  entry and call is counted.
+* **Machine bootstrap.** `armerald-rt` provides the bus (`crates/armerald-rt/src/bus.rs`),
+  CPU and banks (`cpu.rs`), flag primitives (`flags.rs`), SWI HLE (`bios.rs`) and the
+  exception entry/return used when an interrupt is taken. The BIOS SWIs are native Rust:
+  decompression (LZ77/RL/Huffman), unfilters, BitUnPack, CpuSet/CpuFastSet, division,
+  square root, arctangent and the affine helpers. Halt/Stop/IntrWait stop the run with
+  `Stop::Halt`. The formats were taken from GBATEK and checked against this image's data.
+* **Verification.** `crates/armerald-codegen/tests/emission.rs` checks lowering rules on
+  synthetic images; `crates/emerald-gen/tests/boot.rs` runs the real dump from the entry
+  point to the first VBlank-synchronised main-loop iteration and asserts that every executed
+  block is in the generated table and that no destination was unresolved (see ROADMAP M4
+  for the measured numbers).
+
 ---
 
 ## 3. The three problems the design is built around
@@ -135,23 +182,30 @@ in order of preference:
    tables addressed by `add pc, pc, rn, lsl #2` or `ldr pc, [pc, rn, lsl #2]`, stored
    callbacks and `bx` whose register is provably a constant are resolved during analysis
    (M3).
-2. **Dispatch at runtime.** A generated dispatcher checks that an indirect destination
-   belongs to a recompiled function and jumps there, so an unresolved pointer stays native.
-3. **Interpret the remainder.** Only destinations that are neither resolved nor in the
-   recompiled set fall back to a small interpreter, with a counter and a log entry per
-   address so the holes can be closed one by one. The fallback is a safety net, never the
-   engine. The analyzer writes the worklist for this: every unresolved destination with its
-   address, containing function, reason and disassembly.
+2. **Dispatch at runtime.** `dispatch(cpu, target, thumb)` normalises bit 0, looks the
+   destination up in `DISPATCH_BLOCKS` (every basic block, so a destination may resume mid
+   function) and calls the owner. A destination in `RETURN_ADDRESSES` resumes the generated
+   caller that made the `bl`. This keeps unresolved pointers native whenever they land on
+   code the analyzer did find.
+3. **Interpret the remainder.** Destinations that are neither generated blocks nor generated
+   return sites fall back to `Cpu::interpret`, a small ARMv4T/Thumb interpreter with its own
+   call stack, banked registers and SWI HLE. Every entry and call is counted and logged so the
+   holes can be closed one by one. It also runs code copied into RAM at runtime (the Flash
+   library's stack routine, the IWRAM interrupt dispatcher). The fallback is a safety net,
+   never the engine. The analyzer writes the worklist for this: every unresolved destination
+   with its address, containing function, reason and disassembly.
 
 ### 3.2 Code copied into RAM
 
 Routines copied to IWRAM/EWRAM do not exist as recompilable code at their final address.
 The analyzer detects `CpuSet`/`CpuFastSet` calls whose source, destination and length are
 constants in one block, records the copy (source, destination, length, site) and marks the
-source range `copied-code` when it looks like a function. Recovery and recompilation of the
-blob at its destination, or an explicit "interpreted" marker for dynamic copies, is
-code-generation work (M4). Dynamic copies (DMA, loops) are not detected statically and stay
-in the unresolved list.
+source range `copied-code` when it looks like a function. M4 does not recompile those blobs
+into the generated module: the runtime copies them into the emulated RAM and the interpreter
+executes them at their new address, counted like any other fallback. That is how the boot run
+survives the Flash library's stack routine. The IWRAM copy of the interrupt dispatcher has
+the same treatment. Dynamic copies (DMA, loops) are not detected statically and stay in the
+unresolved list; recompiling RAM blobs at their destination is M5 work.
 
 ### 3.3 Data mistaken for code
 

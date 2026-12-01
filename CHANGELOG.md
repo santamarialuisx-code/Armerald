@@ -6,10 +6,51 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Milestones M2 and M3 are in this section: the decoder covers the whole ARMv4T instruction
-set and the analyzer turns the image into a function graph plus a coverage report.
+Milestones M2, M3 and M4 are in this section: the decoder covers the whole ARMv4T instruction
+set, the analyzer turns the image into a function graph plus a coverage report, and the code
+generator plus runtime recompile and boot the cartridge. M4's measured acceptance run is in
+`docs/ROADMAP.md`.
 
 ### Added
+
+- **Code generator (`armerald-codegen`).** One Rust function per analysed function, with one
+  `match cpu.pc` arm per basic block, native direct calls and tail calls, ARM/Thumb return
+  addresses (Thumb `bl` sets bit 0 of `lr`), literal-pool folding (10 561 loads on this
+  image), the two resolved jump-table idioms as bounds-checked Rust `match`es, the
+  `DISPATCH_BLOCKS` table over all 22 068 blocks, `RETURN_ADDRESSES` for interpreted
+  epilogues, and `dispatch`/`entry`/`is_recompiled_address` entry points. Options:
+  `--no-fold-pools`, `--no-jump-tables`, `--deny-interpreter-fallback`.
+- **Machine runtime (`armerald-rt`), the M4 bootstrap subset.** Memory bus with ROM/EWRAM/
+  IWRAM/VRAM/palette/OAM/I-O regions and mirrors, unaligned-load rotation, 16-/32-bit I/O
+  register semantics (including word writes to paired DMA registers), immediate DMA channels,
+  timers, VBlank/HBlank/VCount lines and the IE/IF/IME controller, CPU modes with banked
+  `sp`/`lr`/`spsr`, ARM flag primitives, and the SWI HLE (RegisterRamReset, Halt/Stop/
+  IntrWait, Div/DivArm/Sqrt/ArcTan/ArcTan2, CpuSet/CpuFastSet, affine helpers, BitUnPack,
+  LZ77, RL, Huffman, Diff8/Diff16, sound stubs). The GBATEK formats were fixed and checked
+  against the image's data.
+- **Interpreter fallback and IRQ bootstrap.** `Cpu::interpret` executes ARMv4T/Thumb code for
+  RAM copies and unresolved destinations with its own call stack and counters, and the
+  runtime takes interrupts through the game's own handler using a sentinel return address.
+  Boot runs the Flash library's stack-copied Thumb routine and the IWRAM copy of the
+  interrupt dispatcher through it.
+- **`armerald emit`.** Runs the analyser and code generator and writes the module
+  (`gen/generated.rs` by default), with `--symbols`, `--out`, `--no-fold-pools`,
+  `--no-jump-tables` and `--deny-interpreter-fallback`.
+- **In-process recompiler build.** `emerald-gen/build.rs` loads the image from
+  `ARMERALD_ROM` (or `rom/`), analyses it, applies `symbols.toml`, generates the module,
+  writes it to `OUT_DIR` and caches by `CODEGEN_VERSION` + SHA-1 + options. Without a dump it
+  emits a placeholder so the workspace still builds.
+- **Boot acceptance test.** `crates/emerald-gen/tests/boot.rs` compiles the 27 MB generated
+  module and executes it from the entry point to the first completed VBlank-synchronised
+  main-loop iteration: 221 771 block entries, 1 335 882 instructions, 35 BIOS calls, 8
+  interrupts, 653 089 interpreted instructions, 0 faults, 0 unresolved destinations, all 333
+  executed blocks present in `DISPATCH_BLOCKS`. The image has no boot-path BIOS `Halt`, so
+  the criterion is documented as the VBlank handshake instead.
+- **Emission tests.** `crates/armerald-codegen/tests/emission.rs` checks the lowering rules
+  over synthetic images (discovery, call linkage, Thumb `lr`, literal folding, conditional
+  returns, determinism, hash mismatch, faulting entries).
+- **Symbol overlay additions** for this image: `IntrMain` (`0x08000248`) and `WaitForVBlank`
+  (`0x080008AC`), both verified by disassembly and runtime trace.
 
 - **Static analyser (`armerald-analyze`).** Recursive descent from the reset vector, the
   header entry point, every direct `bl`, IRQ handlers installed at `0x03007FFC`, resolved
@@ -56,6 +97,11 @@ set and the analyzer turns the image into a function graph plus a coverage repor
 
 ### Changed
 
+- The analyser now models conditional returns (`bx<cond> lr`, `pop<cond> {pc}`) as
+  `Terminator::ConditionalReturn` instead of an unconditional return, which adds the
+  fall-through edge that the boot path needs.
+- Thumb `bl` link registers carry bit 0 in the decoder, the analyzer's constant tracker and
+  the generated code, matching the `pop {r0}; bx r0` epilogues.
 - The workspace now depends on `armerald-analyze` from the CLI, and `armerald-arm` re-exports
   `CoprocessorOp` and `ExtensionKind` so consumers do not have to reach into the module.
 - `rom-info` now reports the **header type** bytes (fixed value `0x96`, main unit code,
@@ -67,6 +113,19 @@ set and the analyzer turns the image into a function graph plus a coverage repor
   undefined instead of rendering a misleading `cmp`.
 
 ### Fixed
+
+- **Review fixes.** IRQ entry now honours the `CPSR.I` mask (it previously fired with
+  interrupts disabled), unaligned 32-bit writes to the I/O window align down instead of
+  landing on an odd register, and `emerald-gen`'s build cache is dropped when a placeholder
+  module is written so a later build with the image regenerates instead of reusing it.
+- **BIOS decompression formats.** Huffman used the wrong tree/bitstream offset and counted
+  four-bit output in nibbles instead of bytes; BitUnPack consumed source units most
+  significant first; RL did not zero-pad to a four-byte boundary; the Diff filters did not
+  align the header read. All four now follow the mGBA/GBATEK behaviour and are covered by
+  synthetic streams in `bios.rs`.
+- **A dump from a different revision is refused at load time.** `emerald-gen` compares the
+  image's SHA-1 with the one baked into the generated module and returns
+  `BootError::Revision` instead of running mismatched code; the guard has a test.
 
 - The reset vector is now required to be an **unconditional** ARM branch (`0xEA…`). The
   loader previously checked only bits 27:24, so a conditional branch or `bl` at offset 0

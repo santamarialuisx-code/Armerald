@@ -119,10 +119,10 @@ Acceptance — measured on the real dump, `gen/` output is git-ignored:
 ```text
 cargo run -p armerald-cli -- analyze "rom/Pokemon - Edicion Esmeralda (Spain).gba"
 rom          POKEMON EMER (BPES, 16 MiB, sha1 fe1558a3dcb0360ab558969e09b690888b846dd9)
-functions    4 526 (17 ARM, 4 509 Thumb)
-instructions 156 629
-coverage     code 336 302 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 248 B
-unresolved   5 264 destinations
+functions    4 527 (18 ARM, 4 509 Thumb)
+instructions 156 633
+coverage     code 336 318 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 232 B
+unresolved   5 265 destinations
 symbols      overlay 'symbols.toml' applied
 wrote        gen/symbols.json
              gen/coverage.md
@@ -131,21 +131,78 @@ wrote        gen/symbols.json
 `symbols.json` is 2.6 MiB and `coverage.md` 503 KiB for this image. Both are deterministic:
 the same image and options produce byte-identical files. The code share is small because
 the cartridge is mostly compressed graphics, audio and map data; those bytes stay in the
-unclassified bucket instead of being claimed as code. The 5 264 unresolved destinations
+unclassified bucket instead of being claimed as code. The 5 265 unresolved destinations
 are the dispatcher/interpreter worklist for M4/M5. `armerald analyze --no-pointer-tables
 --no-literal-pointers` runs the conservative variant (direct roots only) for comparison.
 
-## M4 — Code generation · **planned**
+## M4 — Code generation · **done**
 
-* One Rust `fn` per detected function; basic blocks as labelled loops; direct calls where
-  the target is known; dispatch table otherwise.
-* PC-relative loads folded to constants when the pool is static.
-* `emerald-gen/build.rs` runs the analyzer + code generator in-process, caches by ROM SHA-1
-  in `OUT_DIR`, and writes `generated.rs`.
-* Interpreter fallback only for destinations the analyzer could not resolve, with a counter.
+One native Rust function per analysed function, plus the machine the game actually needs to
+reach its first frame.
 
-Acceptance: `cargo check` of the generated crate, then execution from the entry point until
-the first `Halt` without desynchronising (verified against the runtime's trace).
+* **ABI.** Every recompiled function is `fn f_name(cpu: &mut Cpu) -> Result<(), Stop>`.
+  Registers live in `Cpu`; a block first calls `cpu.advance(n)` to account for its
+  instructions, bus traffic and interrupts, then executes the lowered instructions. A
+  function ends with `return Ok(())` (a return) or a direct tail call.
+* **Blocks and dispatch.** Every basic block is a `match cpu.pc` arm inside its function's
+  `'dispatch: loop`. A single generated table (`DISPATCH_BLOCKS`, 22 068 entries) maps every
+  block address to its owner function, so a computed destination can resume at any block
+  boundary, not only at a function entry. `RETURN_ADDRESSES` records every `bl` return site so
+  a computed `bx lr`/`pop {pc}` from the interpreter can resume the generated caller.
+* **Calls and tail calls.** Known `bl` targets become native calls; the ARM `bl` writes the
+  even return address, the Thumb `bl` writes `return | 1` (the epilogues use `bx rN`).
+  Known tail calls become `return f_target(cpu)`. Unresolved destinations go through
+  `dispatch(cpu, target, thumb)`.
+* **Literal pools.** PC-relative loads whose pool word is static are folded to a literal
+  assignment (10 561 loads on this image); `--no-fold-pools` disables it.
+* **Jump tables.** The two idioms the analyser resolves (`add pc` branch tables and
+  `ldr pc` pointer tables) are emitted as bounds-checked Rust `match` on the table index,
+  with one arm per valid entry.
+* **Interpreter fallback.** Destinations that are neither recompiled nor resolvable are
+  interpreted (ARMv4T + Thumb-1, banked SP/LR/SPSR, BIOS SWIs) and counted
+  (`Stats::interpreted`, `Stats::interpreter_calls`); `--deny-interpreter-fallback` turns a
+  fallback into an error for CI. This is what runs the Flash library's stack-copied Thumb
+  routine and the IWRAM copy of the interrupt dispatcher.
+* **Bootstrap machine.** `armerald-rt` grew the memory bus (ROM/EWRAM/IWRAM/VRAM/palette/OAM/
+  I/O, mirrors, unaligned rotation, DMA, timers, VBlank/HBlank/VCount/IRQ lines), the CPU
+  register bank and flags helpers, SWI HLE (RegisterRamReset, Halt/IntrWait, Div, Sqrt,
+  ArcTan, CpuSet/CpuFastSet, affine, BitUnPack, LZ77/RL/Huffman, Diff filters, sound
+  stubs) and the exception entry/return used by the game's IRQ handler. PPU/APU/save are
+  still M5.
+* **Pipeline.** `emerald-gen/build.rs` loads the ROM given by `ARMERALD_ROM` (or
+  `rom/…`), analyses it, applies `symbols.toml`, generates the module and writes it to
+  `OUT_DIR/generated.rs`. It caches by `CODEGEN_VERSION` + ROM SHA-1 + options; a missing ROM
+  produces a placeholder module so the workspace still builds. `armerald emit` writes the
+  same source to `gen/generated.rs` for inspection.
+
+Acceptance — measured on the real dump (SHA-1 `fe1558a3…46dd9`):
+
+```text
+cargo check -p emerald-gen                                  # ~2 min, 27 MB generated module
+cargo test -p emerald-gen --test boot -- --nocapture
+recompiled module  4 527 functions · 22 068 blocks · 156 633 instructions · 10 561 folded loads
+stop               breakpoint at 0x080008AC (WaitForVBlank, second entry)
+run                221 771 block entries · 1 335 882 instructions
+                  35 BIOS calls · 8 interrupts · 653 089 interpreted instructions (11 fallbacks)
+trace              333 unique blocks, all in the recompiled table
+                  0 unresolved destinations · 0 faults
+```
+
+**Deviation from the planned criterion.** The plan stopped at the first BIOS `Halt`. This
+image contains exactly one Halt-class SWI in the whole analysed image, in a non-boot routine:
+the startup path and main loop synchronise by polling a VBlank flag. The acceptance is
+therefore the first *completed* VBlank-synchronised main-loop iteration (the second entry into
+`WaitForVBlank`, after one interrupt was taken and serviced through the game's own handler),
+with the trace and zero faults/unresolved destinations proving no desynchronisation. The
+interpreter fallback is exercised by the Flash library's copied routine and by the IWRAM
+interrupt dispatcher, both of which run during boot.
+
+Known limits carried into M5: IRQ timing is block-granular (no per-scanline PPU yet), the
+BIOS HLE is cross-checked against GBATEK/mGBA for the single-buffer formats this path uses but
+does not cover the read-by-callback variants, and the split jump-table idiom
+`ldr r0,=table; lsl; add; ldr r0,[r0]; mov pc,r0` is still interpreted rather than statically
+resolved.
+
 
 ## M5 — Hardware runtime · **planned**
 

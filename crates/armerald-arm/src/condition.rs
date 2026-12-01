@@ -92,6 +92,29 @@ impl Condition {
         }
     }
 
+    /// The four-bit encoding of this condition.
+    #[must_use]
+    pub const fn code(self) -> u8 {
+        match self {
+            Self::Eq => 0,
+            Self::Ne => 1,
+            Self::Cs => 2,
+            Self::Cc => 3,
+            Self::Mi => 4,
+            Self::Pl => 5,
+            Self::Vs => 6,
+            Self::Vc => 7,
+            Self::Hi => 8,
+            Self::Ls => 9,
+            Self::Ge => 10,
+            Self::Lt => 11,
+            Self::Gt => 12,
+            Self::Le => 13,
+            Self::Al => 14,
+            Self::Nv => 15,
+        }
+    }
+
     /// Whether the instruction always executes.
     #[must_use]
     pub const fn is_always(self) -> bool {
@@ -122,5 +145,13 @@ mod tests {
         assert_eq!(Condition::Nv.suffix(), "nv");
         assert!(Condition::Al.is_always());
         assert!(!Condition::Eq.is_always());
+    }
+
+    #[test]
+    fn codes_round_trip_the_decoder_table() {
+        for (index, condition) in Condition::ALL.into_iter().enumerate() {
+            assert_eq!(condition.code(), index as u8);
+            assert_eq!(Condition::from_bits(u32::from(condition.code())), condition);
+        }
     }
 }
