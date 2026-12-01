@@ -31,6 +31,10 @@ set and the analyzer turns the image into a function graph plus a coverage repor
   entry discovery, conditional branches, literal pools, interworking through `bx`, jump
   tables, undefined encodings, IRQ handler detection, `CpuSet`/`CpuFastSet` copies, overlay
   application and collisions, determinism and report schema, and the block bound.
+- **Analyser acceptance test on the real cartridge.** `tests/real_rom.rs` runs the full
+  analysis twice when a dump is available, checks the SHA-1, the entry function, an IRQ
+  handler, minimum function/code counts, byte accounting and byte-identical `symbols.json`;
+  it skips with a note when the image is absent, so CI stays image-free.
 - **Complete ARMv4 / Thumb-1 coverage.** ARM: `swp`/`swpb`, `cdp`, `mcr`/`mrc`, `ldc`/`stc`,
   and every remaining data-processing/transfer corner (`msr` register and immediate forms,
   rotated immediates, `rrx`, register-specified shifts). Thumb-1: `sxth`/`sxtb`/`uxth`/`uxtb`,
@@ -64,6 +68,9 @@ set and the analyzer turns the image into a function graph plus a coverage repor
 
 ### Fixed
 
+- The reset vector is now required to be an **unconditional** ARM branch (`0xEA…`). The
+  loader previously checked only bits 27:24, so a conditional branch or `bl` at offset 0
+  was accepted and decoded as if it were a plain `b`.
 - Thumb format 1 decoded the shift source from `Rd` instead of `Rs`.
 - ARM single data transfers read bit 25 with the wrong polarity (a literal load such as
   `ldr r1, [pc, #0x10]` decoded as a register offset).

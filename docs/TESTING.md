@@ -78,8 +78,20 @@ jump table, undefined encodings, IRQ handler installation, `CpuFastSet` copies, 
 application and name collisions, determinism and schema, the markdown report, and the block
 bound.
 
-The acceptance run uses the real cartridge and is not part of `cargo test` (it needs the
-image and writes `gen/`):
+The real cartridge is covered by two layers. The automated one skips with a note when no
+dump is available (so CI is a no-op):
+
+```powershell
+$env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+cargo test -p armerald-analyze --test real_rom -- --nocapture
+```
+
+`crates/armerald-analyze/tests/real_rom.rs` runs the full analysis twice, checks the SHA-1
+of the image, asserts the entry function and an IRQ handler were discovered, guards the
+minimum function/code counts and byte accounting, and requires both `symbols.json`
+renderings to be byte-identical.
+
+The manual acceptance run additionally writes `gen/`:
 
 ```powershell
 cargo run -p armerald-cli -- analyze "rom/Pokemon - Edicion Esmeralda (Spain).gba"

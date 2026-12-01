@@ -296,6 +296,21 @@ mod tests {
     }
 
     #[test]
+    fn rejects_a_conditional_branch_as_the_entry_point() {
+        // `bne 0x08000204`: opcode 101, but not the unconditional reset branch.
+        let mut image = synthetic_image();
+        image[0..4].copy_from_slice(&0x1A00_007Fu32.to_le_bytes());
+
+        let error = Rom::from_bytes(image).expect_err("must be rejected");
+        assert!(matches!(
+            error,
+            RomError::InvalidEntryPoint {
+                opcode: 0x1A00_007F
+            }
+        ));
+    }
+
+    #[test]
     fn maps_addresses_to_offsets_and_back() {
         let rom = Rom::from_bytes(synthetic_image()).expect("synthetic image must load");
 

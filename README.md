@@ -150,12 +150,15 @@ cargo test --workspace
 
 CI runs the same three checks on Linux and Windows. The suite never needs the cartridge: the
 loader is exercised with a synthetic 16 MiB fixture and the disassembler with hand-encoded
-blocks. Two extra layers light up when the files are present:
+blocks. Three extra layers light up when the files are present:
 
 ```powershell
 # Walk the first 64 KiB of your own dump in both instruction sets.
 $env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
 cargo test -p armerald-arm --test real_images -- --nocapture
+
+# Analyse the cartridge twice and assert the graph and symbols.json are deterministic.
+cargo test -p armerald-analyze --test real_rom -- --nocapture
 
 # Regenerate the disassembler golden files after an intentional change.
 $env:ARMERALD_UPDATE_SNAPSHOTS = "1"
