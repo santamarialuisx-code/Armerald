@@ -71,7 +71,7 @@ impl Cpu {
         self.stats.interpreter_calls += 1;
         self.last_interpreted.clear();
         self.interpret_entries.push_back(target);
-        if self.interpret_entries.len() > 64 {
+        if self.interpret_entries.len() > 256 {
             self.interpret_entries.pop_front();
         }
         let mut mode = if target & 1 != 0 || thumb_hint {
@@ -83,7 +83,6 @@ impl Cpu {
         let started = self.stats.instructions;
         let mut calls: Vec<u32> = Vec::new();
         let mut irq_check = 0u32;
-
         loop {
             if self.stats.instructions - started >= INTERPRET_LIMIT {
                 return Err(Stop::Budget {
@@ -91,18 +90,18 @@ impl Cpu {
                     address: pc,
                 });
             }
+            if let Some(stop) = self.breakpoint_hit(pc) {
+                return Err(stop);
+            }
             irq_check += 1;
             if irq_check >= 4096 {
                 irq_check = 0;
                 self.pc = pc;
                 self.service_interrupts()?;
             }
-            if let Some(stop) = self.breakpoint_hit(pc) {
-                return Err(stop);
-            }
+            self.pc = pc;
             self.stats.interpreted += 1;
-            self.stats.instructions += 1;
-            self.bus.advance(1);
+            self.advance_interpreted()?;
             if self.last_interpreted.len() == 64 {
                 self.last_interpreted.pop_front();
             }
@@ -128,10 +127,6 @@ impl Cpu {
                 Ok(Control::Continue) => pc = next,
                 Ok(Control::Jump { target, exchange }) => {
                     let address = target & !1;
-                    self.interpret_jumps.push_back((pc, target));
-                    if self.interpret_jumps.len() > 128 {
-                        self.interpret_jumps.pop_front();
-                    }
                     if target == crate::cpu::IRQ_RETURN_SENTINEL {
                         return Ok(InterpretOutcome::Jump {
                             address: target,
@@ -150,14 +145,47 @@ impl Cpu {
                         continue;
                     }
                     if is_return_instruction(&instruction) {
-                        if let Some(return_address) = calls.pop() {
-                            pc = return_address;
-                            continue;
+                        // A return only pops the interpreter's call stack when it really
+                        // targets the recorded return site. `ldr pc, [table]` and `pop {pc}`
+                        // are also used as jump tables/tail calls, and popping for those
+                        // would desynchronise the stack.
+                        let aligned = target & !1;
+                        if let Some(&top) = calls.last() {
+                            if (top & !1) == aligned {
+                                calls.pop();
+                                pc = top & !1;
+                                continue;
+                            }
                         }
-                        return Ok(InterpretOutcome::Jump {
-                            address: target,
-                            thumb: mode == Mode::Thumb,
-                        });
+                        if !is_code_address(aligned) {
+                            return Err(self.fault(pc, "interpreted return left the mapped image"));
+                        }
+                        if self.resumes_natively(aligned) {
+                            return Ok(InterpretOutcome::Jump {
+                                address: target,
+                                thumb: if exchange {
+                                    target & 1 != 0
+                                } else {
+                                    mode == Mode::Thumb
+                                },
+                            });
+                        }
+                        // A return inside the interpreted handler chain, such as the IWRAM
+                        // interrupt dispatcher's `bx` to a handler and the handler's
+                        // `bx lr` back: stay in this interpreter context instead of
+                        // unwinding to the generated dispatcher, which would restart the
+                        // handler with a fresh interpreter state and recurse.
+                        mode = if exchange {
+                            if target & 1 != 0 {
+                                Mode::Thumb
+                            } else {
+                                Mode::Arm
+                            }
+                        } else {
+                            mode
+                        };
+                        pc = aligned;
+                        continue;
                     }
                     let next_mode = if exchange {
                         if target & 1 != 0 {

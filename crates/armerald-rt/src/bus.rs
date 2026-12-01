@@ -1,23 +1,22 @@
 //! The GBA memory bus the recompiled code talks to.
 //!
-//! Scope for M4 is deliberately "enough machine to execute the cartridge's startup path":
-//! ROM, both RAMs, palette/VRAM/OAM, the I/O window with the registers the boot code
-//! touches, immediate DMA, simple timers, VCOUNT/DISPSTAT timing and interrupt request
-//! flags. The PPU, APU and the full Flash state machine arrive with M5; nothing here
-//! renders a frame yet.
+//! The bus owns every memory region (ROM, both work RAMs, palette, VRAM, OAM, the I/O
+//! register block and the Flash save window), the interrupt controller, the four timers, the
+//! four DMA channels and the PPU. It is the only place that knows what an address means.
+//!
+//! Timing is driven by [`Bus::advance`], which accounts the CPU cycles of a basic block and
+//! raises the display, timer and DMA events that fell inside it. Data accesses add the
+//! `WAITCNT` wait states they would cost on the hardware. The PPU renders each visible
+//! scanline at the start of its HBlank; the framebuffer is complete when the VBlank interrupt
+//! fires.
 //!
 //! Every access goes through [`Bus::read8`]/[`Bus::write8`] and their wider cousins, which
-//! enforce the map, mirroring and the ARM7TDMI's unaligned-load rotation. The CPU never
-//! looks at raw pointers, and the crate contains no `unsafe`.
+//! enforce the map, mirroring and the ARM7TDMI's unaligned-load rotation. The CPU never looks
+//! at raw pointers, and the crate contains no `unsafe`.
 
 use armerald_hw::Region;
 
-/// Cycles in one scanline.
-const CYCLES_PER_LINE: u64 = 1232;
-/// Scanlines in one frame (160 visible + 68 vertical blank).
-const LINES_PER_FRAME: u64 = 228;
-/// First scanline of vertical blank.
-const VBLANK_LINE: u64 = 160;
+use crate::ppu::{CYCLES_PER_LINE, Color, HBLANK_START_CYCLE, LINES_PER_FRAME, Ppu, VISIBLE_LINES};
 
 /// Size of the 1 Mbit Flash save media.
 const FLASH_SIZE: usize = 128 * 1024;
@@ -43,6 +42,28 @@ enum FlashCommand {
     Erase,
 }
 
+/// Per-timer counters. The reload value and control bits live in the I/O array.
+#[derive(Debug, Clone, Copy, Default)]
+struct TimerState {
+    /// Cycles folded into the timer so far, before the prescaler.
+    pending: u64,
+    /// Current 16-bit counter value.
+    counter: u32,
+    /// Whether the timer was enabled on the previous tick.
+    enabled: bool,
+}
+
+/// A DMA channel's internal state between triggers.
+#[derive(Debug, Clone, Copy, Default)]
+struct DmaChannel {
+    /// Whether the channel is armed for a future VBlank/HBlank trigger.
+    armed: bool,
+    /// Whether the transfer repeats on every trigger.
+    repeat: bool,
+    /// Start timing field (`0` immediate, `1` VBlank, `2` HBlank, `3` special).
+    timing: u8,
+}
+
 /// The cartridge and the GBA's memory-mapped hardware.
 #[derive(Debug)]
 pub struct Bus {
@@ -64,32 +85,26 @@ pub struct Bus {
     gpio: u16,
     /// CPU cycles executed since reset.
     cycles: u64,
-    /// Last scanline whose events were raised.
-    line: u64,
+    /// Scanlines elapsed since reset, including the vertical blank.
+    absolute_line: u64,
+    /// Scanline modulo one frame (`VCOUNT`).
+    line: u32,
+    /// Whether the HBlank event of the current line has already fired.
+    hblank_done: bool,
+    /// Whether VCOUNT matched the DISPSTAT setting on the previous check (edge detection).
+    vcount_matched: bool,
+    /// Frame index completed and not yet consumed by the CPU.
+    frame_ready: Option<u64>,
     /// Timer counters, kept as free-running values.
     timers: [TimerState; 4],
-}
-
-/// Per-timer counters. The reload value and control bits live in the I/O array.
-#[derive(Debug, Clone, Copy, Default)]
-struct TimerState {
-    /// Cycles folded into the timer so far, before the prescaler.
-    pending: u64,
-    /// Current 16-bit counter value.
-    counter: u32,
-    /// Whether the timer was enabled on the previous tick.
-    enabled: bool,
-}
-
-impl TimerState {
-    /// A fresh disabled timer.
-    const fn new() -> Self {
-        Self {
-            pending: 0,
-            counter: 0,
-            enabled: false,
-        }
-    }
+    /// DMA channel state between triggers.
+    dma: [DmaChannel; 4],
+    /// Set while a DMA transfer is running, so nested DMA writes cannot recurse.
+    dma_running: bool,
+    /// Whether data accesses charge their `WAITCNT` wait states.
+    wait_states: bool,
+    /// The PPU (framebuffer and affine reference points).
+    ppu: Ppu,
 }
 
 impl Bus {
@@ -111,8 +126,16 @@ impl Bus {
             keyinput: 0x03FF,
             gpio: 0,
             cycles: 0,
+            absolute_line: 0,
             line: 0,
-            timers: [TimerState::new(); 4],
+            hblank_done: false,
+            vcount_matched: true,
+            frame_ready: None,
+            timers: [TimerState::default(); 4],
+            dma: [DmaChannel::default(); 4],
+            dma_running: false,
+            wait_states: true,
+            ppu: Ppu::new(),
         }
     }
 
@@ -122,21 +145,55 @@ impl Bus {
         &self.rom
     }
 
+    /// The current framebuffer, one BGR555 colour per pixel, top-left first.
+    #[must_use]
+    pub fn framebuffer(&self) -> &[Color] {
+        self.ppu.framebuffer()
+    }
+
+    /// The PPU that produced the framebuffer.
+    #[must_use]
+    pub fn ppu(&self) -> &Ppu {
+        &self.ppu
+    }
+
+    /// The PPU, mutably, for tests and the graphics inspector.
+    pub fn ppu_mut(&mut self) -> &mut Ppu {
+        &mut self.ppu
+    }
+
+    /// How many complete frames the PPU has finished.
+    #[must_use]
+    pub fn frame_index(&self) -> u64 {
+        self.ppu.frame_index()
+    }
+
+    /// Takes the index of a frame that finished since the last call.
+    pub fn take_frame(&mut self) -> Option<u64> {
+        self.frame_ready.take()
+    }
+
+    /// The number of CPU cycles executed since reset.
+    #[must_use]
+    pub const fn cycles(&self) -> u64 {
+        self.cycles
+    }
+
     /// Whether the CPU is on a scanline inside vertical blank.
     #[must_use]
     pub fn in_vblank(&self) -> bool {
-        self.vcount() >= VBLANK_LINE as u32
+        self.vcount() >= VISIBLE_LINES as u32
     }
 
     /// The current scanline (`VCOUNT`).
     #[must_use]
-    pub fn vcount(&self) -> u32 {
-        self.line as u32
+    pub const fn vcount(&self) -> u32 {
+        self.line
     }
 
     /// Interrupt request flags (`IF`) as they would be read.
     #[must_use]
-    pub fn interrupt_flags(&self) -> u16 {
+    pub const fn interrupt_flags(&self) -> u16 {
         self.interrupt_flags
     }
 
@@ -145,106 +202,351 @@ impl Bus {
         self.interrupt_flags &= !mask;
     }
 
+    /// Enables or disables the wait-state cost of data accesses.
+    ///
+    /// Instruction fetches are always one cycle per instruction; this only controls whether
+    /// data reads and writes add the `WAITCNT` delay. Diagnostic tests turn it off to compare
+    /// behaviour with a cycle-neutral bus.
+    pub fn set_wait_states(&mut self, enabled: bool) {
+        self.wait_states = enabled;
+    }
+
+    /// Whether data accesses charge wait states.
+    #[must_use]
+    pub const fn wait_states(&self) -> bool {
+        self.wait_states
+    }
+
+    /// Reads a byte without advancing the clock or any timer. For diagnostics and tests.
+    #[must_use]
+    pub fn peek8(&self, address: u32) -> u8 {
+        self.peek_memory(address, 1) as u8
+    }
+
+    /// Reads a halfword without advancing the clock. For diagnostics and tests.
+    #[must_use]
+    pub fn peek16(&self, address: u32) -> u16 {
+        self.peek_memory(address, 2) as u16
+    }
+
+    /// Reads a word without advancing the clock. For diagnostics and tests.
+    #[must_use]
+    pub fn peek32(&self, address: u32) -> u32 {
+        self.peek_memory(address, 4)
+    }
+
+    /// A side-effect-free memory read used by diagnostics; I/O registers read as zero.
+    fn peek_memory(&self, address: u32, width: u32) -> u32 {
+        let mut value = 0u32;
+        for index in 0..width {
+            let byte = match Region::of(address + index) {
+                Some(Region::Ewram) => {
+                    self.ewram[((address + index - 0x0200_0000) as usize) & 0x3_FFFF]
+                }
+                Some(Region::Iwram) => {
+                    self.iwram[((address + index - 0x0300_0000) as usize) & 0x7FFF]
+                }
+                Some(Region::Palette) => {
+                    self.palette[((address + index - 0x0500_0000) as usize) & 0x3FF]
+                }
+                Some(Region::Vram) => {
+                    self.vram[((address + index - 0x0600_0000) as usize) % self.vram.len()]
+                }
+                Some(Region::Oam) => self.oam[((address + index - 0x0700_0000) as usize) & 0x3FF],
+                Some(Region::CartridgeRom0 | Region::CartridgeRom1 | Region::CartridgeRom2) => {
+                    let offset =
+                        (((address + index) & 0x01FF_FFFF) as usize) & (self.rom.len() - 1);
+                    self.rom[offset]
+                }
+                Some(Region::SaveMedia) => {
+                    self.flash[self.flash_bank * FLASH_BANK_SIZE
+                        + (((address + index - 0x0E00_0000) as usize) & (FLASH_BANK_SIZE - 1))]
+                }
+                _ => 0,
+            };
+            value |= u32::from(byte) << (index * 8);
+        }
+        value
+    }
+
     /// Advances time by `instructions` and raises the display/timer events that elapsed.
+    ///
+    /// Basic blocks call this once with their instruction count; data accesses charge their
+    /// own wait states through the bus accessors, so the caller does not have to know about
+    /// them.
     pub fn advance(&mut self, instructions: u32) {
-        // One cycle per instruction is a simplification that keeps polling loops on
-        // VCOUNT making progress; wait states are an M5 concern.
         self.cycles += u64::from(instructions);
         self.advance_timers(u64::from(instructions));
-        let line = (self.cycles / CYCLES_PER_LINE) % LINES_PER_FRAME;
-        while self.line != line {
-            self.line = (self.line + 1) % LINES_PER_FRAME;
-            self.raise_line_events(self.line);
+        self.sync_display();
+    }
+
+    /// Advances time by an explicit number of cycles without executing an instruction.
+    ///
+    /// Used by the BIOS wait calls (`Halt`, `IntrWait`) while the CPU is parked.
+    pub fn advance_cycles(&mut self, cycles: u64) {
+        self.cycles += cycles;
+        self.advance_timers(cycles);
+        self.sync_display();
+    }
+
+    /// Raises the scanline events that fell before the current cycle count.
+    fn sync_display(&mut self) {
+        loop {
+            let line_start = self.absolute_line * CYCLES_PER_LINE;
+            let hblank_at = line_start + HBLANK_START_CYCLE;
+            if !self.hblank_done && self.cycles >= hblank_at {
+                self.hblank_done = true;
+                self.enter_hblank();
+            }
+            let next_line = line_start + CYCLES_PER_LINE;
+            if self.cycles < next_line {
+                return;
+            }
+            self.absolute_line += 1;
+            self.line = (self.absolute_line % LINES_PER_FRAME) as u32;
+            self.hblank_done = false;
+            self.enter_line_start();
+        }
+    }
+
+    /// Raises the events tied to entering a scanline.
+    fn enter_line_start(&mut self) {
+        let line = self.line;
+        let dispstat = self.dispstat_stored();
+        if line == VISIBLE_LINES as u32 {
+            // Entering VBlank closes the frame and starts the VBlank-timed DMA channels.
+            self.ppu.begin_vblank();
+            self.frame_ready = Some(self.ppu.frame_index());
+            if dispstat & 0x0008 != 0 {
+                self.request_interrupt(0);
+            }
+            self.trigger_timed_dma(1);
+        }
+        // The VCount-match flag is edge-triggered: only a 0→1 transition requests an IRQ.
+        let matched = u32::from(dispstat >> 8) == line;
+        if matched && !self.vcount_matched && dispstat & 0x0020 != 0 {
+            self.request_interrupt(2);
+        }
+        self.vcount_matched = matched;
+    }
+
+    /// Renders the visible part of a line and fires its HBlank services.
+    ///
+    /// HBlank interrupts fire on every line, including the hidden VBlank lines, as the
+    /// hardware does; HBlank DMA only runs on visible lines.
+    fn enter_hblank(&mut self) {
+        let line = self.line;
+        let visible = line < VISIBLE_LINES as u32;
+        if visible {
+            self.ppu
+                .render_scanline(line, &self.io, &self.palette, &self.vram, &self.oam);
+        }
+        let dispstat = self.dispstat_stored();
+        if dispstat & 0x0010 != 0 {
+            self.request_interrupt(1);
+        }
+        if visible {
+            self.trigger_timed_dma(2);
+        }
+    }
+
+    /// Runs every armed DMA channel with the given start timing.
+    fn trigger_timed_dma(&mut self, timing: u8) {
+        for channel in 0..4 {
+            if self.dma[channel].armed && self.dma[channel].timing == timing {
+                self.run_dma(channel);
+                if !self.dma[channel].repeat {
+                    self.dma[channel].armed = false;
+                }
+            }
         }
     }
 
     /// Raises the interrupt requests tied to entering a scanline.
-    fn raise_line_events(&mut self, line: u64) {
-        // HBlank starts after the visible pixel run of every line.
-        self.request_interrupt(1);
-        if line == VBLANK_LINE {
-            self.request_interrupt(0);
-        }
-        if u64::from(self.vcount_setting()) == line {
-            self.request_interrupt(2);
-        }
-    }
-
-    /// Sets one bit of `IF` when the corresponding event fires.
-    ///
-    /// `IF` records the request even when `IE` does not enable it; the interrupt controller
-    /// checks `IE & IF & IME` when the CPU is ready to take an exception (M5).
     pub fn request_interrupt(&mut self, bit: u16) {
         self.interrupt_flags |= 1 << bit;
     }
 
-    /// `DISPSTAT` bits 8–15: the scanline compared against `VCOUNT`.
-    fn vcount_setting(&self) -> u8 {
-        self.io[0x05]
+    /// `DISPSTAT` enable bits as last written (bits 3–5 and the VCount setting).
+    fn dispstat_stored(&self) -> u16 {
+        u16::from_le_bytes([self.io[0x04], self.io[0x05]]) & 0xFFF8
     }
 
-    /// `DISPSTAT` as read back: enable/select bits plus the live status bits.
+    /// `DISPSTAT` as read back: stored enable/setting bits plus the live status bits.
     fn dispstat(&self) -> u16 {
-        let stored = u16::from_le_bytes([self.io[0x04], self.io[0x05]]) & 0xFFF8;
+        let stored = self.dispstat_stored();
         let mut status = 0;
-        if self.vcount() >= VBLANK_LINE as u32 {
+        // The VBlank flag covers lines 160–226; it is already clear on line 227.
+        if (160..=226).contains(&self.line) {
             status |= 1;
         }
-        // HBlank is not modelled per pixel; report it as inactive.
-        if u32::from((stored >> 8) as u8) == self.vcount() {
+        if self.hblank_done {
+            status |= 2;
+        }
+        if self.vcount_matched {
             status |= 4;
         }
         stored | status
     }
 
+    /// Advances the timers, honouring prescalers, cascades, reloads and overflow IRQs.
     fn advance_timers(&mut self, delta_cycles: u64) {
+        let mut cascade_ticks = [0u64; 4];
         for index in 0..4 {
-            let low = u16::from_le_bytes([self.io[0x100 + index * 4], self.io[0x101 + index * 4]]);
-            let high = u16::from_le_bytes([self.io[0x102 + index * 4], self.io[0x103 + index * 4]]);
-            let enabled = high & 0x0080 != 0 && high & 0x0004 == 0;
+            let base = 0x100 + index * 4;
+            let reload = u16::from_le_bytes([self.io[base], self.io[base + 1]]) as u32;
+            let control = u16::from_le_bytes([self.io[base + 2], self.io[base + 3]]);
+            let enabled = control & 0x0080 != 0;
             if !enabled {
-                self.timers[index].enabled = false;
-                self.timers[index].pending = 0;
+                let timer = &mut self.timers[index];
+                timer.enabled = false;
+                timer.pending = 0;
                 continue;
             }
-            let prescaler = match high & 0x0003 {
-                0 => 1,
-                1 => 64,
-                2 => 256,
-                _ => 1024,
-            };
-            let reload = u32::from(low);
-            let irq_enabled = high & 0x0040 != 0;
-            let overflowed = {
+            let cascade = index > 0 && control & 0x0004 != 0;
+            let ticks = if cascade {
+                cascade_ticks[index]
+            } else {
+                let prescaler = match control & 0x0003 {
+                    0 => 1,
+                    1 => 64,
+                    2 => 256,
+                    _ => 1024,
+                };
                 let timer = &mut self.timers[index];
-                if !timer.enabled {
-                    timer.enabled = true;
-                    timer.counter = reload;
-                    timer.pending = 0;
-                }
                 timer.pending += delta_cycles;
                 let ticks = timer.pending / prescaler;
                 timer.pending %= prescaler;
-                if ticks == 0 {
-                    false
-                } else {
-                    timer.counter = timer.counter.wrapping_add(ticks as u32);
-                    let mut overflowed = false;
-                    while timer.counter > 0xFFFF {
-                        timer.counter = reload + (timer.counter - 0x1_0000);
-                        overflowed = true;
-                    }
-                    overflowed
-                }
+                ticks
             };
-            if overflowed && irq_enabled {
+            let timer = &mut self.timers[index];
+            if !timer.enabled {
+                timer.enabled = true;
+                timer.counter = reload;
+                timer.pending = 0;
+            }
+            if ticks == 0 {
+                continue;
+            }
+            let mut value = timer.counter + ticks as u32;
+            let mut overflows = 0u64;
+            while value > 0xFFFF {
+                value = reload + (value - 0x1_0000);
+                overflows += 1;
+            }
+            timer.counter = value;
+            if overflows == 0 {
+                continue;
+            }
+            if control & 0x0040 != 0 {
                 self.request_interrupt(3 + index as u16);
+            }
+            if index < 3 {
+                cascade_ticks[index + 1] += overflows;
             }
         }
     }
 
+    // -- memory -------------------------------------------------------------------------
+
     /// Reads one byte from the address space.
     pub fn read8(&mut self, address: u32) -> u8 {
+        self.charge_access(address, 1);
+        self.read8_raw(address)
+    }
+
+    /// Reads a little-endian halfword. Unaligned halfword loads return the rotated value,
+    /// as the ARM7TDMI does.
+    pub fn read16(&mut self, address: u32) -> u16 {
+        self.charge_access(address, 2);
+        self.read16_raw(address)
+    }
+
+    /// Reads a little-endian word. Unaligned word loads return the rotated word, as the
+    /// ARM7TDMI does. Word reads from the I/O window go through the 16-bit handlers so
+    /// generated registers such as `VCOUNT` and the paired DMA registers read correctly.
+    pub fn read32(&mut self, address: u32) -> u32 {
+        self.charge_access(address, 4);
+        self.read32_raw(address)
+    }
+
+    /// Writes one byte to the address space.
+    pub fn write8(&mut self, address: u32, value: u8) {
+        self.charge_access(address, 1);
+        self.write8_raw(address, value);
+    }
+
+    /// Writes a little-endian halfword. Unaligned stores are aligned down, as on ARMv4.
+    pub fn write16(&mut self, address: u32, value: u16) {
+        self.charge_access(address, 2);
+        self.write16_raw(address, value);
+    }
+
+    /// Writes a little-endian word. Unaligned stores are aligned down, as on ARMv4.
+    ///
+    /// Word writes into the I/O window are split into the two 16-bit register writes they
+    /// are on the hardware; games rely on that for paired registers such as the DMA
+    /// control/count pair, where the second half starts the transfer.
+    pub fn write32(&mut self, address: u32, value: u32) {
+        self.charge_access(address, 4);
+        self.write32_raw(address, value);
+    }
+
+    /// Accounts the wait states of one data access.
+    ///
+    /// Instruction fetches are counted as one cycle per instruction by [`Bus::advance`]; a
+    /// data access adds the `WAITCNT` delay of the region it touches. DMA transfers run with
+    /// their own timing, so they are exempt.
+    fn charge_access(&mut self, address: u32, units: u64) {
+        if self.dma_running || units == 0 || !self.wait_states {
+            return;
+        }
+        let cost = self.access_cost(address, units);
+        if cost == 0 {
+            return;
+        }
+        self.cycles += cost;
+        self.advance_timers(cost);
+    }
+
+    /// Wait-state cost of `units` 16-bit accesses at `address`.
+    fn access_cost(&self, address: u32, units: u64) -> u64 {
+        let waitcnt = u16::from_le_bytes([self.io[0x204], self.io[0x205]]);
+        let per_unit = match Region::of(address) {
+            Some(Region::Ewram) => 2,
+            Some(Region::CartridgeRom0) => {
+                u64::from((waitcnt >> 2) & 0x0003)
+                    + if units > 1 {
+                        u64::from((waitcnt >> 4) & 0x0001)
+                    } else {
+                        0
+                    }
+            }
+            Some(Region::CartridgeRom1) => {
+                u64::from((waitcnt >> 5) & 0x0003)
+                    + if units > 1 {
+                        u64::from((waitcnt >> 7) & 0x0001)
+                    } else {
+                        0
+                    }
+            }
+            Some(Region::CartridgeRom2) => {
+                u64::from((waitcnt >> 8) & 0x0003)
+                    + if units > 1 {
+                        u64::from((waitcnt >> 10) & 0x0001)
+                    } else {
+                        0
+                    }
+            }
+            Some(Region::SaveMedia) => u64::from(waitcnt & 0x0003),
+            _ => 0,
+        };
+        // A 32-bit access is two 16-bit bus cycles; 8-bit accesses still use one bus cycle.
+        let units = units.div_ceil(2);
+        per_unit * units
+    }
+
+    fn read8_raw(&mut self, address: u32) -> u8 {
         // Internal work RAM mirrors across its whole 16 MiB window, not only the region
         // declared in the memory map; real code relies on that.
         if (0x0200_0000..0x0300_0000).contains(&address) {
@@ -270,14 +572,15 @@ impl Bus {
         }
     }
 
-    /// Reads a little-endian halfword. Unaligned halfword loads return the rotated value,
-    /// as the ARM7TDMI does.
-    pub fn read16(&mut self, address: u32) -> u16 {
+    fn read16_raw(&mut self, address: u32) -> u16 {
         if matches!(Region::of(address), Some(Region::Io)) {
             return self.read_io16(address - 0x0400_0000);
         }
         let aligned = address & !1;
-        let value = u16::from_le_bytes([self.read8(aligned), self.read8(aligned.wrapping_add(1))]);
+        let value = u16::from_le_bytes([
+            self.read8_raw(aligned),
+            self.read8_raw(aligned.wrapping_add(1)),
+        ]);
         if address & 1 != 0 {
             value.rotate_right(8)
         } else {
@@ -285,10 +588,7 @@ impl Bus {
         }
     }
 
-    /// Reads a little-endian word. Unaligned word loads return the rotated word, as the
-    /// ARM7TDMI does. Word reads from the I/O window go through the 16-bit handlers so
-    /// generated registers such as `VCOUNT` and the paired DMA registers read correctly.
-    pub fn read32(&mut self, address: u32) -> u32 {
+    fn read32_raw(&mut self, address: u32) -> u32 {
         if matches!(Region::of(address), Some(Region::Io)) && address & 3 == 0 {
             let low = u32::from(self.read_io16(address - 0x0400_0000));
             let high = u32::from(self.read_io16(address - 0x0400_0000 + 2));
@@ -297,7 +597,7 @@ impl Bus {
         let aligned = address & !3;
         let mut bytes = [0u8; 4];
         for (index, byte) in bytes.iter_mut().enumerate() {
-            *byte = self.read8(aligned.wrapping_add(index as u32));
+            *byte = self.read8_raw(aligned.wrapping_add(index as u32));
         }
         let value = u32::from_le_bytes(bytes);
         if address & 3 != 0 {
@@ -307,8 +607,7 @@ impl Bus {
         }
     }
 
-    /// Writes one byte to the address space.
-    pub fn write8(&mut self, address: u32, value: u8) {
+    fn write8_raw(&mut self, address: u32, value: u8) {
         if (0x0200_0000..0x0300_0000).contains(&address) {
             self.ewram[(address & 0x3_FFFF) as usize] = value;
             return;
@@ -345,24 +644,18 @@ impl Bus {
         }
     }
 
-    /// Writes a little-endian halfword. Unaligned stores are aligned down, as on ARMv4.
-    pub fn write16(&mut self, address: u32, value: u16) {
+    fn write16_raw(&mut self, address: u32, value: u16) {
         if matches!(Region::of(address), Some(Region::Io)) {
             self.write_io16(address - 0x0400_0000, value);
             return;
         }
         let aligned = address & !1;
         let bytes = value.to_le_bytes();
-        self.write8(aligned, bytes[0]);
-        self.write8(aligned.wrapping_add(1), bytes[1]);
+        self.write8_raw(aligned, bytes[0]);
+        self.write8_raw(aligned.wrapping_add(1), bytes[1]);
     }
 
-    /// Writes a little-endian word. Unaligned stores are aligned down, as on ARMv4.
-    ///
-    /// Word writes into the I/O window are split into the two 16-bit register writes they
-    /// are on the hardware; games rely on that for paired registers such as the DMA
-    /// control/count pair, where the second half starts the transfer.
-    pub fn write32(&mut self, address: u32, value: u32) {
+    fn write32_raw(&mut self, address: u32, value: u32) {
         if matches!(Region::of(address), Some(Region::Io)) {
             // ARMv4 word stores ignore the low address bits; align before splitting so an
             // unaligned store cannot land on an odd (and therefore different) register.
@@ -375,9 +668,11 @@ impl Bus {
         let aligned = address & !3;
         let bytes = value.to_le_bytes();
         for (index, byte) in bytes.iter().enumerate() {
-            self.write8(aligned.wrapping_add(index as u32), *byte);
+            self.write8_raw(aligned.wrapping_add(index as u32), *byte);
         }
     }
+
+    // -- I/O window ---------------------------------------------------------------------
 
     fn read_io8(&mut self, offset: u32) -> u8 {
         let offset = offset as usize;
@@ -413,6 +708,15 @@ impl Bus {
             0x0202 => self.interrupt_flags,
             // GPIO data: bits the CPU drove are read back.
             0x00C4 => self.gpio,
+            // BG2X/BG2Y and BG3X/BG3Y internal reference points.
+            0x0028 => self.ppu.read_affine_reference(0, 0, false),
+            0x002A => self.ppu.read_affine_reference(0, 0, true),
+            0x002C => self.ppu.read_affine_reference(0, 1, false),
+            0x002E => self.ppu.read_affine_reference(0, 1, true),
+            0x0038 => self.ppu.read_affine_reference(1, 0, false),
+            0x003A => self.ppu.read_affine_reference(1, 0, true),
+            0x003C => self.ppu.read_affine_reference(1, 1, false),
+            0x003E => self.ppu.read_affine_reference(1, 1, true),
             // Timer counters.
             0x0100 | 0x0104 | 0x0108 | 0x010C => {
                 let index = ((offset - 0x0100) / 4) as usize;
@@ -497,11 +801,6 @@ impl Bus {
                     self.flash_command = FlashCommand::Unlock1;
                 } else if value == 0xF0 {
                     self.flash_command = FlashCommand::Idle;
-                } else {
-                    let index =
-                        self.flash_bank * FLASH_BANK_SIZE + (offset & (FLASH_BANK_SIZE - 1));
-                    // The window is read-only in command mode; plain writes are ignored.
-                    let _ = index;
                 }
             }
         }
@@ -518,10 +817,16 @@ impl Bus {
         match offset {
             // VCOUNT is read-only.
             0x0006 => {}
-            // DISPSTAT keeps its status bits read-only.
+            // DISPSTAT keeps its status bits read-only. Writing LYC re-evaluates the match
+            // immediately, and a 0→1 transition can raise the VCount interrupt at once.
             0x0004 => {
                 let stored = value & 0xFFF8;
                 self.io[0x04..0x06].copy_from_slice(&stored.to_le_bytes());
+                let matched = u32::from(stored >> 8) == self.line;
+                if matched && !self.vcount_matched && stored & 0x0020 != 0 {
+                    self.request_interrupt(2);
+                }
+                self.vcount_matched = matched;
             }
             // KEYINPUT is read-only; KEYCNT next to it is storage.
             0x0130 => {}
@@ -530,27 +835,43 @@ impl Bus {
             // GPIO data: only the bits marked as outputs are driven; keep it simple and
             // read back exactly what was written.
             0x00C4 => self.gpio = value,
-            // DMA control: an enabled channel runs immediately.
+            // BG2/BG3 affine reference points.
+            0x0028 => self.ppu.write_affine_reference(0, 0, false, value),
+            0x002A => self.ppu.write_affine_reference(0, 0, true, value),
+            0x002C => self.ppu.write_affine_reference(0, 1, false, value),
+            0x002E => self.ppu.write_affine_reference(0, 1, true, value),
+            0x0038 => self.ppu.write_affine_reference(1, 0, false, value),
+            0x003A => self.ppu.write_affine_reference(1, 0, true, value),
+            0x003C => self.ppu.write_affine_reference(1, 1, false, value),
+            0x003E => self.ppu.write_affine_reference(1, 1, true, value),
+            // DMA control: an enabled channel starts immediately or arms for a trigger.
             0x00BA => self.write_dma_control(0, value),
             0x00C6 => self.write_dma_control(1, value),
             0x00D2 => self.write_dma_control(2, value),
             0x00DE => self.write_dma_control(3, value),
-            // Timer low words load the counter.
+            // Timer low words change the reload value; they only disturb the counter while the
+            // timer is stopped.
             0x0100 | 0x0104 | 0x0108 | 0x010C => {
                 let index = ((offset - 0x0100) / 4) as usize;
                 self.io[offset as usize..offset as usize + 2].copy_from_slice(&value.to_le_bytes());
-                self.timers[index].counter = u32::from(value);
-                self.timers[index].pending = 0;
+                if !self.timers[index].enabled {
+                    self.timers[index].counter = u32::from(value);
+                }
             }
-            // Timer control: enabling restarts from the reload value.
+            // Timer control: a 0→1 transition of the enable bit reloads the counter.
             0x0102 | 0x0106 | 0x010A | 0x010E => {
                 let index = ((offset - 0x0102) / 4) as usize;
+                let was_enabled = self.timers[index].enabled;
                 self.io[offset as usize..offset as usize + 2].copy_from_slice(&value.to_le_bytes());
-                let enable = value & 0x0080 != 0 && value & 0x0004 == 0;
-                let low =
-                    u16::from_le_bytes([self.io[0x100 + index * 4], self.io[0x101 + index * 4]]);
-                self.timers[index].counter = u32::from(low);
-                self.timers[index].pending = 0;
+                let enable = value & 0x0080 != 0;
+                if enable && !was_enabled {
+                    let low = u16::from_le_bytes([
+                        self.io[0x100 + index * 4],
+                        self.io[0x101 + index * 4],
+                    ]);
+                    self.timers[index].counter = u32::from(low);
+                    self.timers[index].pending = 0;
+                }
                 self.timers[index].enabled = enable;
             }
             _ => {
@@ -562,34 +883,63 @@ impl Bus {
         }
     }
 
-    /// Runs a DMA channel immediately when its enable bit is written.
-    ///
-    /// Start timing (immediate/VBlank/HBlank/special) is not distinguished in M4: the copy
-    /// happens at the write. The game treats that as a completed transfer, which is enough
-    /// for the startup path; per-scanline triggering is part of the M5 PPU work.
+    /// Handles a write to a `DMAxCNT` register: starts it, arms it or disables it.
     fn write_dma_control(&mut self, channel: usize, value: u16) {
         let base = 0x00B0 + channel * 12;
+        self.io[base + 10..base + 12].copy_from_slice(&value.to_le_bytes());
         if value & 0x8000 == 0 {
-            let stored = value & 0x7FFF;
-            self.io[base + 10..base + 12].copy_from_slice(&stored.to_le_bytes());
+            self.dma[channel] = DmaChannel::default();
             return;
         }
+        let timing = ((value >> 12) & 3) as u8;
+        let repeat = value & 0x0200 != 0;
+        self.dma[channel] = DmaChannel {
+            armed: timing != 0,
+            repeat,
+            timing,
+        };
+        if timing == 0 {
+            // Immediate transfers run when the control register is written.
+            self.run_dma(channel);
+            self.dma[channel].armed = false;
+        } else if timing == 3 {
+            // Special timing: channel 1/2 serve the sound FIFOs, channel 3 video capture.
+            // The FIFO path is driven by the sound engine (M7); nothing to arm here yet.
+            self.dma[channel].armed = false;
+        }
+    }
 
+    /// Runs one DMA transfer using the registers as they currently are.
+    fn run_dma(&mut self, channel: usize) {
+        if self.dma_running {
+            return;
+        }
+        let base = 0x00B0 + channel * 12;
         let source = u32::from_le_bytes(self.io[base..base + 4].try_into().unwrap_or([0; 4]));
         let destination =
             u32::from_le_bytes(self.io[base + 4..base + 8].try_into().unwrap_or([0; 4]));
         let raw_count = u16::from_le_bytes([self.io[base + 8], self.io[base + 9]]);
-        let count = if raw_count == 0 {
-            0x1_0000usize
+        let control = u16::from_le_bytes([self.io[base + 10], self.io[base + 11]]);
+        let count = if channel == 3 {
+            if raw_count == 0 {
+                0x1_0000usize
+            } else {
+                usize::from(raw_count)
+            }
         } else {
-            usize::from(raw_count)
+            let units = raw_count & 0x3FFF;
+            if units == 0 {
+                0x4000usize
+            } else {
+                usize::from(units)
+            }
         };
-        let unit = if value & 0x0400 != 0 { 4 } else { 2 };
+        let unit = if control & 0x0400 != 0 { 4 } else { 2 };
         let word = unit == 4;
 
         // Source and destination address control: 0 increment, 1 decrement, 2 fixed.
-        let destination_step = step_for((value >> 5) & 0x3, unit);
-        let source_step = step_for((value >> 7) & 0x3, unit);
+        let destination_step = step_for((control >> 5) & 0x3, unit);
+        let source_step = step_for((control >> 7) & 0x3, unit);
 
         let address_mask = if channel == 3 {
             0x0FFF_FFFF
@@ -599,71 +949,29 @@ impl Bus {
         let mut source = source & address_mask & !(unit as u32 - 1);
         let mut destination = destination & address_mask & !(unit as u32 - 1);
 
+        self.dma_running = true;
         for _ in 0..count {
             if word {
-                let data = self.read32_bus(source);
-                self.write32_bus(destination, data);
+                let data = self.read32_raw(source);
+                self.write32_raw(destination, data);
             } else {
-                let data = self.read16_bus(source);
-                self.write16_bus(destination, data);
+                let data = self.read16_raw(source);
+                self.write16_raw(destination, data);
             }
             source = apply_step(source, source_step);
             destination = apply_step(destination, destination_step);
         }
+        self.dma_running = false;
 
-        // Persist the reloaded/current registers the way the hardware leaves them.
-        let destination_control = (value >> 5) & 0x3;
-        let source_control = (value >> 7) & 0x3;
-        if destination_control == 0x3 {
-            // Increment-and-reload: restore the original destination.
-            let original =
-                u32::from_le_bytes(self.io[base + 4..base + 8].try_into().unwrap_or([0; 4]));
-            self.io[base + 4..base + 8].copy_from_slice(&original.to_le_bytes());
-        } else {
-            self.io[base + 4..base + 8].copy_from_slice(&destination.to_le_bytes());
+        let repeat = control & 0x0200 != 0 && (control >> 12) & 3 != 0;
+        if !repeat {
+            // Without repeat the hardware auto-clears the enable bit at the end of the
+            // transfer. The address and count registers keep their programmed values.
+            let stored = control & 0x7FFF;
+            self.io[base + 10..base + 12].copy_from_slice(&stored.to_le_bytes());
         }
-        if source_control == 0x3 {
-            let original = u32::from_le_bytes(self.io[base..base + 4].try_into().unwrap_or([0; 4]));
-            self.io[base..base + 4].copy_from_slice(&original.to_le_bytes());
-        } else {
-            self.io[base..base + 4].copy_from_slice(&source.to_le_bytes());
-        }
-        self.io[base + 8..base + 10].copy_from_slice(&0u16.to_le_bytes());
-        // Clear the enable bit, keep every other control bit.
-        let stored = value & 0x7FFF;
-        self.io[base + 10..base + 12].copy_from_slice(&stored.to_le_bytes());
-        if value & 0x4000 != 0 {
+        if control & 0x4000 != 0 {
             self.request_interrupt(8 + channel as u16);
-        }
-    }
-
-    /// Reads without the I/O special cases; used by DMA engines.
-    fn read16_bus(&mut self, address: u32) -> u16 {
-        u16::from_le_bytes([self.read8(address), self.read8(address.wrapping_add(1))])
-    }
-
-    /// Writes without the I/O special cases; used by DMA engines.
-    fn write16_bus(&mut self, address: u32, value: u16) {
-        let bytes = value.to_le_bytes();
-        self.write8(address, bytes[0]);
-        self.write8(address.wrapping_add(1), bytes[1]);
-    }
-
-    /// Reads a word for a 32-bit DMA transfer.
-    fn read32_bus(&mut self, address: u32) -> u32 {
-        u32::from_le_bytes([
-            self.read8(address),
-            self.read8(address.wrapping_add(1)),
-            self.read8(address.wrapping_add(2)),
-            self.read8(address.wrapping_add(3)),
-        ])
-    }
-
-    /// Writes a word for a 32-bit DMA transfer.
-    fn write32_bus(&mut self, address: u32, value: u32) {
-        let bytes = value.to_le_bytes();
-        for (index, byte) in bytes.iter().enumerate() {
-            self.write8(address.wrapping_add(index as u32), *byte);
         }
     }
 }
@@ -740,9 +1048,39 @@ mod tests {
         assert_eq!(bus.vcount(), 0);
         bus.advance(1232);
         assert_eq!(bus.vcount(), 1);
-        bus.advance(1232 * 160);
+        bus.advance(1232 * 159);
         assert!(bus.in_vblank(), "line 160 starts vertical blank");
+        assert_eq!(
+            bus.interrupt_flags() & 1,
+            0,
+            "VBlank IRQ needs DISPSTAT bit 3"
+        );
+    }
+
+    #[test]
+    fn vblank_interrupt_honours_dispstat_enable() {
+        let mut bus = bus();
+        bus.write16(0x0400_0004, 0x0008);
+        bus.advance(1232 * 160);
+        assert_eq!(bus.vcount(), 160);
         assert_eq!(bus.interrupt_flags() & 1, 1, "VBlank request");
+        // VCOUNT match and its interrupt.
+        bus.write16(0x0400_0004, 0x0008 | 0x0020 | (200 << 8));
+        bus.advance(1232 * 40);
+        assert_eq!(bus.interrupt_flags() & 4, 4, "VCount request");
+    }
+
+    #[test]
+    fn hblank_interrupt_fires_once_per_visible_line() {
+        let mut bus = bus();
+        bus.write16(0x0400_0004, 0x0010);
+        bus.advance(1006);
+        assert_eq!(bus.interrupt_flags() & 2, 2);
+        bus.write16(0x0400_0202, 2);
+        bus.advance(226);
+        assert_eq!(bus.interrupt_flags() & 2, 0, "no second HBlank in one line");
+        bus.advance(1232 - 226);
+        assert_eq!(bus.interrupt_flags() & 2, 2, "next line's HBlank");
     }
 
     #[test]
@@ -786,6 +1124,32 @@ mod tests {
     }
 
     #[test]
+    fn vblank_timed_dma_runs_at_the_vblank_boundary_and_repeats() {
+        let mut bus = bus();
+        for index in 0..4u32 {
+            bus.write16(0x0300_0000 + index * 2, 0x1000 + index as u16);
+            bus.write16(0x0300_0010 + index * 2, 0x2000 + index as u16);
+        }
+        // Channel 0: 4 halfwords, VBlank timing, repeat.
+        bus.write32(0x0400_00B0, 0x0300_0000);
+        bus.write32(0x0400_00B4, 0x0200_0000);
+        bus.write16(0x0400_00B8, 4);
+        bus.write16(0x0400_00BA, 0x8000 | 0x0200 | 0x1000);
+        assert_eq!(bus.read16(0x0200_0000), 0, "not copied before VBlank");
+        bus.advance(1232 * 160);
+        assert_eq!(bus.read16(0x0200_0000), 0x1000);
+        assert_eq!(bus.read16(0x0200_0006), 0x1003);
+        assert_eq!(
+            bus.read16(0x0400_00BA) & 0x8000,
+            0x8000,
+            "repeat stays armed"
+        );
+        // The next frame copies again from the reloaded source.
+        bus.advance(1232 * 228);
+        assert_eq!(bus.read16(0x0200_0000), 0x1000);
+    }
+
+    #[test]
     fn flash_starts_erased_and_answers_the_id_command() {
         let mut bus = bus();
         assert_eq!(bus.read8(0x0E00_0000), 0xFF);
@@ -805,5 +1169,71 @@ mod tests {
         bus.write16(0x0400_0102, 0x0080); // enable, prescaler 1
         bus.advance(10);
         assert_eq!(bus.read16(0x0400_0100), 10);
+    }
+
+    #[test]
+    fn cascaded_timers_increment_on_overflow() {
+        let mut bus = bus();
+        // Timer 0 overflows every 4 ticks (reload 0xFFFC), timer 1 cascades from it.
+        bus.write16(0x0400_0100, 0xFFFC);
+        bus.write16(0x0400_0102, 0x0080);
+        bus.write16(0x0400_0104, 0);
+        bus.write16(0x0400_0106, 0x0080 | 0x0004);
+        bus.advance(4);
+        assert_eq!(
+            bus.read16(0x0400_0100),
+            0xFFFC,
+            "overflow reloads the timer"
+        );
+        assert_eq!(bus.read16(0x0400_0104), 1, "one cascade tick");
+    }
+
+    #[test]
+    fn timer_overflow_requests_its_interrupt() {
+        let mut bus = bus();
+        bus.write16(0x0400_0100, 0xFFFF);
+        bus.write16(0x0400_0102, 0x0080 | 0x0040);
+        bus.advance(1);
+        assert_eq!(bus.interrupt_flags() & (1 << 3), 1 << 3);
+    }
+
+    #[test]
+    fn framebuffer_starts_black_and_a_frame_completes_at_vblank() {
+        let mut bus = bus();
+        assert_eq!(bus.frame_index(), 0);
+        assert!(bus.framebuffer().iter().all(|&pixel| pixel == 0));
+        bus.advance(1232 * 160);
+        assert_eq!(bus.frame_index(), 1);
+        assert_eq!(bus.take_frame(), Some(1));
+        assert_eq!(bus.take_frame(), None);
+    }
+
+    #[test]
+    fn forced_blank_paints_white() {
+        let mut bus = bus();
+        bus.write16(0x0400_0000, 0x0080);
+        bus.advance(1232 * 161);
+        assert!(
+            bus.framebuffer()[..240 * 160]
+                .iter()
+                .all(|&pixel| pixel == 0x7FFF)
+        );
+    }
+
+    #[test]
+    fn text_mode_renders_a_tile() {
+        let mut bus = bus();
+        // Mode 0, BG0 enabled, 16 colours, char base block 1, map base block 0, 256x256.
+        bus.write16(0x0400_0000, 0x0100);
+        bus.write16(0x0400_0008, 0x0004);
+        // Palette entry 1 red.
+        bus.write16(0x0500_0002, 0x001F);
+        // Tile 0, row 0, pixel 0: colour index 1; row 0 is four bytes, nibble order low first.
+        bus.write8(0x0600_4000, 0x11);
+        // Map entry 0: tile 0.
+        bus.write16(0x0600_0000, 0x0000);
+        bus.advance(1232 + 1006);
+        let frame = bus.framebuffer();
+        assert_eq!(frame[0], 0x001F);
     }
 }

@@ -42,6 +42,16 @@ pub enum Stop {
         /// Address of the breakpoint.
         address: u32,
     },
+    /// The frame observer asked the machine to stop after a completed frame.
+    Frame {
+        /// Index of the frame that ended the run.
+        frame: u64,
+    },
+    /// A BIOS `SoftReset` call: the caller should start a fresh machine.
+    SoftReset {
+        /// Address of the `swi` instruction.
+        address: u32,
+    },
     /// The program did something the runtime does not model (undefined encoding, an
     /// unhandled BIOS call, an impossible control-flow edge).
     Fault {
@@ -61,7 +71,9 @@ impl Stop {
             | Self::Unresolved { address, .. }
             | Self::Budget { address, .. }
             | Self::Breakpoint { address }
+            | Self::SoftReset { address }
             | Self::Fault { address, .. } => address,
+            Self::Frame { .. } => 0,
         }
     }
 
@@ -93,6 +105,10 @@ impl fmt::Display for Stop {
             ),
             Self::Breakpoint { address } => {
                 write!(formatter, "breakpoint at {address:#010X}")
+            }
+            Self::Frame { frame } => write!(formatter, "frame {frame} completed"),
+            Self::SoftReset { address } => {
+                write!(formatter, "soft reset at {address:#010X}")
             }
             Self::Fault { address, reason } => {
                 write!(formatter, "fault at {address:#010X}: {reason}")

@@ -13,9 +13,10 @@ answers a different question.
 | Analyzer determinism | Is `symbols.json` byte-identical across runs? | same file |
 | Code emission | Does each lowering rule produce the intended Rust? | `crates/armerald-codegen/tests/emission.rs` |
 | Boot acceptance | Does the real generated module execute from the entry point without desynchronising? | `crates/emerald-gen/tests/boot.rs` |
+| First-frame acceptance (M5) | Does the PPU render the cartridge's first real frame, deterministically? | `crates/emerald-gen/tests/m5_frame.rs` |
 | Public test ROMs | Does the decoder survive *other people's* code? | `crates/armerald-arm/tests/real_images.rs`, `test-roms/` |
-| Differential runs (M5+) | Does the emulated machine match a reference emulator? | planned |
-| Determinism | Same input, same frame hash? | planned |
+| Differential runs (M6+) | Does the emulated machine match a reference emulator? | planned |
+| Determinism | Same input, same frame hash? | `crates/emerald-gen/tests/m5_frame.rs` (two independent runs) |
 
 Nothing here is allowed to put a cartridge image or extracted game content in the
 repository. Tests either synthesise their bytes or skip.
@@ -132,6 +133,23 @@ The first build after touching the runtime or the code generator takes about two
 under a second. `gen/generated.rs` is only a preview written by `armerald emit`; the build
 script writes its own copy under `OUT_DIR` and caches it by `CODEGEN_VERSION` + ROM SHA-1 +
 options, so bump `CODEGEN_VERSION` whenever the emitted text changes.
+
+* `crates/emerald-gen/tests/m5_frame.rs` is the M5 acceptance run. It boots the same module
+  and stops at the first observed frame that is not a uniform backdrop, asserting the measured
+  frame index, FNV-1a pixel hash and palette size; it then boots a second, fresh runtime and
+  asserts the same values. The frame is written to `gen/frames/first_real_frame.ppm` for
+  visual inspection and never committed. Measured: frame 16, hash `6b7af8a983381260`, five
+  colours — the copyright screen.
+
+```powershell
+$env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+cargo test -p emerald-gen --test m5_frame -- --nocapture
+```
+
+`crates/armerald-rt` also carries PPU unit tests over synthetic buffers: forced blank, text
+and affine backgrounds, bitmap modes 3/5 (including the backdrop outside the bitmap), OBJ
+rendering over the backdrop, window edge semantics and the alpha/brightness formulas. They run
+without a cartridge in milliseconds.
 
 ## BIOS HLE
 

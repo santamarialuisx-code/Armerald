@@ -189,11 +189,17 @@ cargo check -p emerald-gen                                  # generated module, 
 cargo test -p emerald-gen --test boot -- --nocapture
 recompiled module  8 083 functions · 37 880 blocks · 264 638 instructions · 18 675 folded loads
 stop               breakpoint at 0x080008AC (WaitForVBlank, second entry)
-run                221 771 block entries · 1 335 882 instructions
-                  35 BIOS calls · 8 interrupts · 653 089 interpreted instructions (11 fallbacks)
-trace              333 unique blocks, all in the recompiled table
-                  0 unresolved destinations · 0 faults
+run                903 035 block entries · 2 942 288 instructions
+                   46 BIOS calls · 24 interrupts · 210 080 interpreted instructions (27 fallbacks)
+trace              360 unique blocks, all in the recompiled table
+                   0 unresolved destinations · 0 faults
 ```
+
+These numbers are re-measured on the M5 runtime: wait states and the interpreter's frame
+handling changed the trace (the original M4 run was 221 771 block entries, 1 335 882
+instructions, 8 interrupts and 653 089 interpreted instructions). The split-table analyser
+added 3 556 functions and 108 005 instructions to the module, but the executed boot path is
+the same block set.
 
 **Deviation from the planned criterion.** The plan stopped at the first BIOS `Halt`. This
 image contains exactly one Halt-class SWI in the whole analysed image, in a non-boot routine:
@@ -204,24 +210,76 @@ with the trace and zero faults/unresolved destinations proving no desynchronisat
 interpreter fallback is exercised by the Flash library's copied routine and by the IWRAM
 interrupt dispatcher, both of which run during boot.
 
-Known limits carried into M5: IRQ timing is block-granular (no per-scanline PPU yet), the
-BIOS HLE is cross-checked against GBATEK/mGBA for the single-buffer formats this path uses but
-does not cover the read-by-callback variants, and a split `ldr r0,=table; …; mov pc,r0` site
-remains a dynamic dispatch by nature — its targets are now discovered and native, but the
-site itself cannot be resolved to one target without the runtime index. Code copied to RAM is
-still interpreted at its destination; recompiling those blobs is M5 work.
+Known limits at the end of M4: IRQ timing was block-granular (closed by the M5 per-scanline
+PPU), the BIOS HLE is cross-checked against GBATEK/mGBA for the single-buffer formats this
+path uses but does not cover the read-by-callback variants (still open), and the split
+`ldr r0,=table; …; mov pc,r0` site is a dynamic dispatch by nature — its targets are now
+discovered and native, but the site itself cannot be resolved to one target without the
+runtime index. Code copied to RAM is still interpreted at its destination; recompiling those
+blobs is M6 work and is also what keeps the interpreter in control after this boot milestone.
 
 
-## M5 — Hardware runtime · **planned**
+## M5 — Hardware runtime · **done**
 
-Bus with wait states, timers, IRQ controller, DMA, PPU with per-scanline timing and IRQ, and
-the BIOS HLE subset (`Halt`, `IntrWait`, `VBlankIntrWait`, `CpuSet`, `CpuFastSet`, the
-decompression routines, `Div`, `Sqrt`, `SoundBias`, …).
+The machine the recompiled code runs on: display, interrupts, DMA, timers, wait states and the
+BIOS wait calls, with a deterministic frame API.
 
-Order of work: `Halt`/`IntrWait` → IRQ → DMA → PPU (text modes first) → BIOS maths and
-decompression.
+* **PPU (`armerald-rt/src/ppu.rs`).** Modes 0–5; text backgrounds (16/256 colours, scroll,
+  flips, all four screen sizes) and affine backgrounds (19.8 reference points, wrap, mosaic);
+  bitmap modes 3/4/5 including the BG2 affine transform; 128 OBJ sprites in normal, affine,
+  semi-transparent and OBJ-window modes with 1D/2D tile mapping; WIN0/WIN1/OBJ windows with the
+  documented priority and WININ/WINOUT split; alpha and brightness blending; screen-anchored
+  mosaic; forced blank displays white. Scanlines are rendered at cycle 1006 of their line, so
+  HBlank/VCount handler changes take effect on the next line, and the framebuffer is complete
+  and frozen when VBlank starts.
+* **Display timing.** 1232 cycles per line, 228 lines; HBlank IRQ on every line including
+  VBlank, HBlank DMA only on visible lines; VBlank flag on lines 160–226 and the VBlank IRQ at
+  line 160; `LYC` matched edge-triggered, including immediate re-evaluation when `DISPSTAT` is
+  written. `VCOUNT`/`DISPSTAT` reads are generated from the live timing.
+* **DMA.** Four channels with immediate/VBlank/HBlank/special start timing, repeat and
+  reload semantics, 16/32-bit units and address stepping, end-of-transfer IRQ. VBlank DMA runs
+  at the VBlank event before the handler; HBlank DMA runs at cycle 1006 of visible lines.
+* **Timers.** Prescalers, reload-on-overflow, 0→1 enable reload, cascade between timers and
+  overflow IRQs. **Bus wait states** from `WAITCNT` are charged per data access.
+* **BIOS HLE.** `Halt`/`Stop`/`IntrWait`/`VBlankIntrWait` now park the CPU and resume through
+  the game's own interrupt handler instead of stopping the run; `SoftReset` unwinds as a
+  restart request. The **`CpuSet`/`CpuFastSet` control bits were corrected** (bit 26 selects
+  32-bit units, bit 24 selects a fixed source), which fixes the sound driver's IWRAM copy.
+* **Frame API.** `Runtime::run_with` hands each completed `Frame` to an observer;
+  `Runtime::run_frames` returns owned frames with a stable FNV-1a hash. The interpreter
+  fallback now delivers frames and respects the instruction budget.
+* **Interpreter coverage fixes.** Generated code installs `is_recompiled`/`is_return_address`
+  checks, `bx` return sites are recorded, and an interpreted `bx lr` back into interpreted code
+  continues in the same context instead of restarting the interpreter (which used to recurse
+  on the IWRAM IRQ dispatcher). The interrupt dispatcher's `bx`-to-handler and its return are
+  covered by unit-level hardware tests only insofar as the real cartridge exercises them.
 
-Acceptance: the cartridge reaches the VBlank loop and shows the first real frame.
+Acceptance — measured on the real dump (SHA-1 `fe1558a3…46dd9`):
+
+```text
+cargo test -p emerald-gen --test m5_frame -- --nocapture
+first real frame: index 16, hash 6b7af8a983381260, 5 distinct colours,
+                  dominant 0x6F7B, 1334 non-dominant pixels
+second fresh run: same index, same hash, same palette (determinism)
+frame dumped to gen/frames/first_real_frame.ppm (git-ignored) and inspected visually:
+the cartridge's copyright screen (grey field, light text glyphs)
+```
+
+The M4 boot acceptance still passes on the M5 runtime; its trace numbers changed because the
+bus now charges wait states and the interpreter services frames:
+
+```text
+cargo test -p emerald-gen --test boot -- --nocapture
+stop: breakpoint at 0x080008AC after 903 035 blocks / 2 942 288 instructions
+      (indirect 6, swis 46, interrupts 24, interpreted 210 080)
+0 faults, 0 unresolved destinations
+```
+
+Known M6 work: after the Flash save library's interpreted path tail-jumps into the game's main
+loop, the interpreter keeps running the main loop (it services interrupts and produces frames,
+and it is what renders the acceptance frame) until its per-call depth limit is reached. Closing
+that path — resolving the tail-jump target statically or compiling RAM copies — is required
+before a long playable session.
 
 ## M6 — Playable · **planned**
 
@@ -256,6 +314,7 @@ states, profiling to 60 fps with margin, cross-platform packaging.
 | Risk | Mitigation |
 | --- | --- |
 | Indirect dispatch leaves holes | Runtime dispatch + interpreter fallback with per-address counters; close holes milestone by milestone |
+| Interpreted tail jump keeps the game loop in the fallback; long runs hit its depth limit | M6: resolve the tail-jump target statically or compile RAM blobs at their destination; the M5 acceptance stops at the first real frame |
 | Code copied to RAM at runtime | Detect copies into executable regions (M3), recompile the blob or interpret it |
 | Literal pools decoded as code | Reachability-first traversal, ambiguity reported as data, explicit suspect list |
 | RTC/Flash modelled wrong | Both are exercised by the game's own save and daily-event code; test with save/reload and clock roll-over |

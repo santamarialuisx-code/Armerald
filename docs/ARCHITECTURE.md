@@ -51,8 +51,8 @@ it without breaking anything.
 | `armerald-analyze` | Recursive-descent control-flow analysis, function discovery, jump tables, ARM/Thumb interworking, data-vs-code classification, coverage report, and the `symbols.toml` overlay. | M3 (done) |
 | `armerald-codegen` | Emits Rust functions from the analyzed graph: basic blocks, direct calls, dispatch tables, literal-pool folding. | M4 (done) |
 | `armerald-hw` | Dictionary of hardware facts: memory map and register addresses. No state, no `unsafe`. | M5 |
-| `armerald-rt` | The machine itself: bus with wait states, DMA, timers, IRQ controller, BIOS HLE, CPU banks; PPU/APU/save follow in M5. | M4–M5 |
-| `armerald-player` | Native frontend: `winit` window, framebuffer presentation, `cpal` audio, gamepad/keyboard input, frame loop, save states. | M5–M7 |
+| `armerald-rt` | The machine itself: bus with wait states, DMA, timers, IRQ controller, BIOS HLE, CPU banks, PPU modes 0–5 and the frame API. | M4–M5 |
+| `armerald-player` | Native frontend: `winit` window, framebuffer presentation, `cpal` audio, gamepad/keyboard input, frame loop, save states. | M6–M7 |
 | `emerald-gen` | The game crate. Its `build.rs` drives the recompiler and writes the generated module into `OUT_DIR`; the crate `include!`s it. | M4 (done) |
 | `armerald-cli` | The `armerald` binary: `rom-info`, `disasm`, `analyze`, and later `emit`, `build`, `run`. | M1, M3 (done) |
 
@@ -162,11 +162,17 @@ reproducible and cacheable.
   jump lands in recompiled code, on a return address, or back in the interpreter. Every
   entry and call is counted.
 * **Machine bootstrap.** `armerald-rt` provides the bus (`crates/armerald-rt/src/bus.rs`),
-  CPU and banks (`cpu.rs`), flag primitives (`flags.rs`), SWI HLE (`bios.rs`) and the
-  exception entry/return used when an interrupt is taken. The BIOS SWIs are native Rust:
-  decompression (LZ77/RL/Huffman), unfilters, BitUnPack, CpuSet/CpuFastSet, division,
-  square root, arctangent and the affine helpers. Halt/Stop/IntrWait stop the run with
-  `Stop::Halt`. The formats were taken from GBATEK and checked against this image's data.
+  CPU and banks (`cpu.rs`), flag primitives (`flags.rs`), SWI HLE (`bios.rs`), the PPU
+  (`ppu.rs`) and the exception entry/return used when an interrupt is taken. The bus owns the
+  display clock: scanlines render at cycle 1006, HBlank/VBlank/VCount IRQs and DMA triggers are
+  derived from it, `VCOUNT`/`DISPSTAT` reads are live, and `WAITCNT` wait states are charged per
+  access. The BIOS SWIs are native Rust: decompression (LZ77/RL/Huffman), unfilters, BitUnPack,
+  CpuSet/CpuFastSet, division, square root, arctangent and the affine helpers. Halt, Stop,
+  IntrWait and VBlankIntrWait park the CPU and resume through the game's own handler.
+* **Frames.** `Runtime::run_with` installs an observer that receives a `Frame` at the VBlank
+  boundary (the framebuffer is complete and frozen there); `Runtime::run_frames` collects
+  owned frames with a stable hash. Rendering is single-threaded, so the same input and image
+  always produce the same frame hash.
 * **Verification.** `crates/armerald-codegen/tests/emission.rs` checks lowering rules on
   synthetic images; `crates/emerald-gen/tests/boot.rs` runs the real dump from the entry
   point to the first VBlank-synchronised main-loop iteration and asserts that every executed
@@ -209,7 +215,9 @@ into the generated module: the runtime copies them into the emulated RAM and the
 executes them at their new address, counted like any other fallback. That is how the boot run
 survives the Flash library's stack routine. The IWRAM copy of the interrupt dispatcher has
 the same treatment. Dynamic copies (DMA, loops) are not detected statically and stay in the
-unresolved list; recompiling RAM blobs at their destination is M5 work.
+unresolved list; recompiling RAM blobs at their destination is M6 work. This is also the path
+that keeps the interpreter in control of the game's main loop after the Flash routine's tail
+jump (see ROADMAP M5, known M6 work).
 
 ### 3.3 Data mistaken for code
 

@@ -6,12 +6,70 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Milestones M2, M3 and M4 are in this section: the decoder covers the whole ARMv4T instruction
-set, the analyzer turns the image into a function graph plus a coverage report, and the code
-generator plus runtime recompile and boot the cartridge. M4's measured acceptance run is in
-`docs/ROADMAP.md`.
+Milestones M2, M3, M4 and M5 are in this section: the decoder covers the whole ARMv4T instruction
+set, the analyzer turns the image into a function graph plus a coverage report, the code
+generator plus runtime recompile and boot the cartridge, and the runtime now renders the first
+real frame. Measured acceptance runs are in `docs/ROADMAP.md`.
 
 ### Added
+
+- **Hardware runtime (`armerald-rt`), the M5 display and peripheral model.**
+  - `ppu.rs`: modes 0–5, text and affine backgrounds (all screen sizes, scroll, flips, wrap,
+    mosaic), bitmap modes 3/4/5 with the BG2 affine transform, 128 OBJ sprites (normal,
+    affine, semi-transparent and OBJ-window modes, 1D/2D tile mapping), WIN0/WIN1/OBJ windows,
+    alpha and brightness blending, screen-anchored mosaic, forced blank. Scanlines render at
+    cycle 1006 so HBlank/VCount effects apply to the next line; the framebuffer is complete at
+    VBlank.
+  - `bus.rs`: generated `VCOUNT`/`DISPSTAT` reads, HBlank/VBlank/VCount timing and IRQs
+    (HBlank on every line, HBlank DMA only on visible lines, VBlank flag on lines 160–226,
+    edge-triggered LYC), four DMA channels with immediate/VBlank/HBlank/special timing and
+    repeat semantics, accurate timers with prescalers/cascade/overflow IRQs, and `WAITCNT`
+    wait states on data accesses.
+  - `bios.rs`: `Halt`/`Stop`/`IntrWait`/`VBlankIntrWait` park the CPU and resume through the
+    game's own interrupt handler; `SoftReset` unwinds as a restart request.
+  - `Runtime::run_with` frame observer, `run_frames`, owned frames and a stable FNV-1a frame
+    hash; all single-threaded and deterministic.
+- **M5 acceptance test** (`crates/emerald-gen/tests/m5_frame.rs`): runs the cartridge until
+  the first frame that is not a uniform backdrop, asserts the measured index/hash/palette,
+  dumps `gen/frames/first_real_frame.ppm`, and repeats the run to prove determinism. Measured:
+  frame 16, hash `6b7af8a983381260`, 5 colours, the copyright screen.
+- **PPU unit tests**: forced blank, text and affine backgrounds, bitmap modes 3 and 5, sprite
+  rendering, window edge semantics and the blending formulas.
+
+### Changed
+
+- `Runtime` now owns the `Cpu`/`Bus` and boots from the cartridge bytes; the generated module
+  installs `is_recompiled`/`is_return_address` checks so the interpreter fallback can tell a
+  native return from a return inside interpreted code.
+- The interpreter fallback now advances the machine clock one instruction at a time, delivers
+  completed frames to the observer and respects the instruction budget, while keeping its
+  coarse 4096-instruction interrupt cadence so game timing does not change.
+- `armerald-codegen` records `bx` return sites as native return addresses and bumps
+  `CODEGEN_VERSION` so generated modules are rebuilt.
+- The M4 boot acceptance trace numbers recorded in `docs/ROADMAP.md` changed because the bus
+  now charges wait states and the interpreter services frames; the acceptance criteria still
+  hold (see the M5 section).
+
+### Fixed
+
+- **`CpuSet`/`CpuFastSet` control bits were inverted.** GBATEK assigns bit 26 to the 32-bit
+  transfer type and bit 24 to the fixed-source (fill) flag; the runtime had them the other way
+  around. The sound driver's 2 KiB IWRAM copy of `SoundMainRAM` was therefore a fill and the
+  game crashed as soon as it called the copied routine. Both routines now follow the hardware
+  and return the advanced source/destination registers.
+- **BIOS wait calls now deliver frames.** `Halt`/`Stop`/`IntrWait`/`VBlankIntrWait` advance
+  the display clock while the CPU is parked; completed frames now reach the frame observer
+  (and can stop the run) instead of being dropped until the next executed instruction.
+- **Interpreter returns inside handlers.** A `bx lr` back into interpreted code (the IWRAM IRQ
+  dispatcher calling a handler and the handler returning) is now continued in the same
+  interpreter context instead of unwinding to the dispatcher and restarting it, which used to
+  recurse until the call-depth limit.
+- **Interpreter call-stack matching.** A return only pops the interpreter's call stack when it
+  targets the recorded return site; `ldr pc, [table]` and `pop {pc}` used as jump tables/tail
+  calls no longer desynchronise it.
+- **DMA register semantics.** Transfers no longer rewrite `SAD`/`DAD`/`CNT_L` (hardware leaves
+  them programmed), the enable bit clears only for non-repeat transfers, and HBlank DMA is not
+  run during VBlank.
 
 - **Code generator (`armerald-codegen`).** One Rust function per analysed function, with one
   `match cpu.pc` arm per basic block, native direct calls and tail calls, ARM/Thumb return

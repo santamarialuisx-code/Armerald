@@ -160,7 +160,15 @@ fn collect_return_addresses(analysis: &Analysis) -> std::collections::BTreeSet<u
                 continue;
             };
             for instruction in &block.instructions {
+                // `bl` writes the return address itself.
                 if matches!(instruction.instruction.op, Op::Branch { link: true, .. }) {
+                    returns.insert(instruction.end());
+                }
+                // `mov lr, pc; bx rN` (or any indirect call that sets lr explicitly) comes
+                // back to the instruction after the `bx`. Recording it here lets the
+                // interpreter hand a returning callee back to the generated block instead of
+                // interpreting the rest of the block (and eventually the whole game).
+                if matches!(instruction.instruction.op, Op::BranchExchange { .. }) {
                     returns.insert(instruction.end());
                 }
             }
@@ -434,6 +442,10 @@ fn write_entry(source: &mut String, entry_address: u32, entry_function: &str) {
     );
     let _ = writeln!(source, "pub fn entry(cpu: &mut Cpu) -> Step {{");
     let _ = writeln!(source, "    cpu.set_irq_handler(irq);");
+    let _ = writeln!(
+        source,
+        "    cpu.set_code_checks(is_recompiled_address, is_return_address);"
+    );
     let _ = writeln!(source, "    cpu.pc = {entry_address:#010X}u32;");
     let _ = writeln!(source, "    {entry_function}(cpu)");
     let _ = writeln!(source, "}}");
