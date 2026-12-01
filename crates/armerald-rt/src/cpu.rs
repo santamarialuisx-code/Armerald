@@ -8,10 +8,12 @@
 //! anything else.
 
 use std::collections::{BTreeSet, VecDeque};
+use std::fmt;
 
 use crate::bios;
 use crate::bus::Bus;
 use crate::flags::{C, N, V, Z, add_with_carry, condition_holds, sub_with_carry};
+use crate::ppu::{Frame, FrameControl, SCREEN_HEIGHT, SCREEN_WIDTH};
 use crate::stop::Stop;
 
 /// Result type every generated function returns.
@@ -89,6 +91,46 @@ const TRACE_FIRST: usize = 64;
 /// return. The actual `CPSR`/`PC` restore is performed by [`Cpu::service_interrupts`].
 pub const IRQ_RETURN_SENTINEL: u32 = 0xFFFF_FFF0;
 
+/// The frame callback slot. A separate type so [`Cpu`] can keep its derived `Debug`.
+/// Signature of a frame observer installed with [`Runtime::run_with`](crate::Runtime::run_with).
+type FrameCallback = Box<dyn FnMut(Frame<'_>) -> FrameControl + Send>;
+
+/// Wrapper so `Cpu` can hold and temporarily take the observer without borrowing issues.
+struct FrameObserver(Option<FrameCallback>);
+
+impl fmt::Debug for FrameObserver {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("FrameObserver")
+            .field("installed", &self.0.is_some())
+            .finish()
+    }
+}
+
+/// Knowledge the generated module installs so the interpreter fallback can tell a return to
+/// native code from a return inside the code it is interpreting.
+///
+/// The interpreter can roam through handlers the game calls with `bx` (the IWRAM interrupt
+/// dispatcher is the main case). When such a handler returns, the destination is not a native
+/// return site and the interpreter must simply continue; a return to a `bl` return address or
+/// to a recompiled block, on the other hand, has to leave the interpreter and resume the
+/// generated caller.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CodeChecks {
+    /// Whether an address starts a recompiled basic block.
+    pub is_recompiled: Option<fn(u32) -> bool>,
+    /// Whether an address is a native `bl` return site.
+    pub is_return_address: Option<fn(u32) -> bool>,
+}
+
+impl CodeChecks {
+    /// Whether `address` must be resumed by the generated dispatcher rather than interpreted.
+    fn resumes_natively(self, address: u32) -> bool {
+        self.is_recompiled.is_some_and(|check| check(address))
+            || self.is_return_address.is_some_and(|check| check(address))
+    }
+}
+
 /// The emulated CPU plus the bus it talks to.
 #[derive(Debug)]
 pub struct Cpu {
@@ -111,8 +153,6 @@ pub struct Cpu {
     trace: Option<Trace>,
     /// The last few program counters executed by the interpreter fallback (diagnostics).
     pub last_interpreted: VecDeque<u32>,
-    /// The most recent interpreter control transfers, oldest first.
-    pub interpret_jumps: VecDeque<(u32, u32)>,
     /// Debug breakpoint: address and how many more times to ignore it.
     breakpoint: Option<(u32, u32)>,
     /// Entry addresses of recent interpreter fallback calls, oldest first.
@@ -121,6 +161,10 @@ pub struct Cpu {
     pub last_bios: Option<(u32, u32, u32, u32, u32)>,
     /// Generated entry point of the user interrupt handler, when one is installed.
     irq_handler: Option<fn(&mut Cpu) -> Step>,
+    /// Called once per completed frame while set.
+    frame_observer: FrameObserver,
+    /// Generated-code knowledge used by the interpreter fallback.
+    code_checks: CodeChecks,
     /// Prevents an interrupt from being taken while one is already being serviced.
     servicing_irq: bool,
     /// Instruction budget; `None` means unlimited.
@@ -145,11 +189,12 @@ impl Cpu {
             stats: Stats::default(),
             trace: None,
             last_interpreted: VecDeque::new(),
-            interpret_jumps: VecDeque::new(),
             breakpoint: None,
             interpret_entries: VecDeque::new(),
             last_bios: None,
             irq_handler: None,
+            frame_observer: FrameObserver(None),
+            code_checks: CodeChecks::default(),
             servicing_irq: false,
             budget: None,
             banks: [Bank::default(); BANKS],
@@ -191,6 +236,41 @@ impl Cpu {
     /// pointer the game wrote to `0x03007FFC` and call the generated dispatcher for it.
     pub fn set_irq_handler(&mut self, handler: fn(&mut Cpu) -> Step) {
         self.irq_handler = Some(handler);
+    }
+
+    /// Installs the callback the runtime calls once per completed frame.
+    ///
+    /// The observer sees a borrowed [`Frame`]; it can copy the pixels or just hash them.
+    pub fn set_frame_observer(
+        &mut self,
+        observer: Box<dyn FnMut(Frame<'_>) -> FrameControl + Send>,
+    ) {
+        self.frame_observer.0 = Some(observer);
+    }
+
+    /// Removes the frame callback.
+    pub fn clear_frame_observer(&mut self) {
+        self.frame_observer.0 = None;
+    }
+
+    /// Installs the generated code's block and return-site checks.
+    ///
+    /// Called by the generated `entry` so the interpreter fallback can distinguish a return
+    /// to native code from a return inside an interpreted handler.
+    pub fn set_code_checks(
+        &mut self,
+        is_recompiled: fn(u32) -> bool,
+        is_return_address: fn(u32) -> bool,
+    ) {
+        self.code_checks = CodeChecks {
+            is_recompiled: Some(is_recompiled),
+            is_return_address: Some(is_return_address),
+        };
+    }
+
+    /// Whether the generated dispatcher can resume at `address`.
+    pub(crate) fn resumes_natively(&self, address: u32) -> bool {
+        self.code_checks.resumes_natively(address)
     }
 
     /// Stops the next `skip` times `address` is reached, then returns [`Stop::Breakpoint`].
@@ -496,6 +576,7 @@ impl Cpu {
             }
         }
         self.bus.advance(instructions);
+        self.deliver_frame()?;
         if let Some(limit) = self.budget {
             if self.stats.instructions > limit {
                 return Err(Stop::Budget {
@@ -505,6 +586,48 @@ impl Cpu {
             }
         }
         self.service_interrupts()?;
+        Ok(())
+    }
+
+    /// Advances the machine by one instruction executed by the interpreter fallback.
+    ///
+    /// Interpreted instructions have to drive the same clock as native blocks: the PPU and
+    /// timers advance, completed frames reach the observer, and the instruction budget
+    /// applies. Interrupt distribution keeps the interpreter's coarser cadence (the caller
+    /// services pending interrupts every few thousand instructions); doing it after every
+    /// instruction would change the game's VBlank timing.
+    pub(crate) fn advance_interpreted(&mut self) -> Step {
+        self.stats.instructions += 1;
+        self.bus.advance(1);
+        self.deliver_frame()?;
+        if let Some(limit) = self.budget {
+            if self.stats.instructions > limit {
+                return Err(Stop::Budget {
+                    instructions: self.stats.instructions,
+                    address: self.pc,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    /// Hands a completed frame to the observer, if any.
+    fn deliver_frame(&mut self) -> Step {
+        if let Some(index) = self.bus.take_frame() {
+            if let Some(mut observer) = self.frame_observer.0.take() {
+                let frame = Frame {
+                    index,
+                    width: SCREEN_WIDTH,
+                    height: SCREEN_HEIGHT,
+                    pixels: self.bus.framebuffer(),
+                };
+                let control = observer(frame);
+                self.frame_observer.0 = Some(observer);
+                if control == FrameControl::Stop {
+                    return Err(Stop::Frame { frame: index });
+                }
+            }
+        }
         Ok(())
     }
 

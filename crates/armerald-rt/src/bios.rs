@@ -4,12 +4,26 @@
 //! recompiled game reaches through `swi` is implemented by hand, following GBATEK's
 //! documented ABI: arguments in `r0`–`r3`, results back in the same registers.
 //!
-//! M4 scope is the subset the startup path needs plus the routines that are cheap to do
-//! correctly (maths, memory fills, LZ77/RL decompression). `Halt` and its waiting variants
-//! end the run with [`Stop::Halt`]; the interrupt controller that resumes from them is M5.
+//! `Halt`, `Stop`, `IntrWait` and `VBlankIntrWait` park the CPU exactly as the BIOS does:
+//! they advance the machine's clock without executing game instructions until an enabled
+//! interrupt is requested, run the game's interrupt handler through the normal exception
+//! path, and then return to the instruction after the `swi`.
 
 use crate::cpu::{Cpu, Step};
 use crate::stop::Stop;
+
+/// Address of `IME`.
+const IME: u32 = 0x0400_0208;
+/// Address of `IE`.
+const IE: u32 = 0x0400_0200;
+
+/// Upper bound on the emulated time a `Halt`-family call may wait before it is declared stuck.
+///
+/// The BIOS waits forever; a recompiler run should not. Ten emulated seconds is far beyond any
+/// legitimate wait on this hardware.
+const MAX_WAIT_CYCLES: u64 = 16_777_216 * 10;
+/// How many cycles a parked CPU advances between interrupt checks.
+const WAIT_SLICE_CYCLES: u64 = 64;
 
 /// Dispatches one `swi`.
 pub fn call(cpu: &mut Cpu, comment: u32, address: u32) -> Step {
@@ -21,18 +35,40 @@ pub fn call(cpu: &mut Cpu, comment: u32, address: u32) -> Step {
         cpu.regs[3],
     ));
     match comment & 0xFF {
-        0x00 => Err(cpu.fault(
-            address,
-            "bios: SoftReset is not supported by the recompiler",
-        )),
+        0x00 => Err(soft_reset(cpu, address)),
         0x01 => {
             register_ram_reset(cpu);
             Ok(())
         }
-        0x02 => Err(halt(2, address)),
-        0x03 => Err(halt(3, address)),
-        0x04 => Err(halt(4, address)),
-        0x05 => Err(halt(5, address)),
+        0x02 | 0x03 => {
+            // Halt and Stop wait for any enabled interrupt. The wake condition is IE & IF;
+            // IME and the CPSR I bit only decide whether the handler runs, not whether the
+            // CPU wakes.
+            let enabled = cpu.bus.read16(IE);
+            wait_for_interrupt(cpu, enabled, false, address)
+        }
+        0x04 => {
+            // IntrWait: r0 = 0 returns immediately if one of the masked flags is already
+            // set; r0 != 0 discards the old flags first. The BIOS forces IME = 1 and leaves
+            // it set.
+            let flag = cpu.regs[0];
+            let mask = cpu.regs[1] as u16;
+            cpu.write16(IME, 1);
+            if flag != 0 {
+                cpu.bus.acknowledge_interrupts(mask);
+                wait_for_interrupt(cpu, mask, false, address)
+            } else if cpu.bus.interrupt_flags() & mask != 0 {
+                Ok(())
+            } else {
+                wait_for_interrupt(cpu, mask, false, address)
+            }
+        }
+        0x05 => {
+            // VBlankIntrWait loads r0 = 1, r1 = VBlank and falls into IntrWait.
+            cpu.write16(IME, 1);
+            cpu.bus.acknowledge_interrupts(1);
+            wait_for_interrupt(cpu, 1, false, address)
+        }
         0x06 => {
             let (quotient, remainder, absolute) = divide(cpu.regs[0] as i32, cpu.regs[1] as i32);
             cpu.regs[0] = quotient as u32;
@@ -119,8 +155,38 @@ pub fn call(cpu: &mut Cpu, comment: u32, address: u32) -> Step {
     }
 }
 
-const fn halt(swi: u32, address: u32) -> Stop {
-    Stop::Halt { swi, address }
+/// SoftReset: signals that the machine should restart from the cartridge entry point.
+///
+/// A recompiler cannot jump out of a native Rust call chain, so the runtime unwinds with
+/// [`Stop::SoftReset`] and the caller starts a fresh machine.
+fn soft_reset(cpu: &mut Cpu, address: u32) -> Stop {
+    let _ = cpu;
+    Stop::SoftReset { address }
+}
+
+/// Parks the CPU until one of the interrupts in `mask` is requested, then runs the handler.
+///
+/// This is the shared implementation of `Halt`, `Stop`, `IntrWait` and `VBlankIntrWait`. The
+/// CPU executes no game instructions while parked, but the bus keeps advancing, so timers,
+/// DMA and the PPU behave exactly as they do while the game runs.
+fn wait_for_interrupt(cpu: &mut Cpu, mask: u16, clear_old: bool, address: u32) -> Step {
+    if clear_old {
+        cpu.bus.acknowledge_interrupts(mask);
+    }
+    let mut waited = 0u64;
+    loop {
+        let flags = cpu.bus.interrupt_flags();
+        if flags & mask != 0 {
+            break;
+        }
+        if waited >= MAX_WAIT_CYCLES {
+            return Err(cpu.fault(address, "bios: interrupt wait timed out"));
+        }
+        cpu.bus.advance_cycles(WAIT_SLICE_CYCLES);
+        waited += WAIT_SLICE_CYCLES;
+    }
+    cpu.service_interrupts()?;
+    Ok(())
 }
 
 /// Signed division as the BIOS performs it, including the absolute-quotient register.
@@ -207,45 +273,55 @@ fn fill(cpu: &mut Cpu, address: u32, length: u32, value: u8) {
 }
 
 /// `CpuSet`: copy or fill with optional 32-bit units.
+///
+/// GBATEK control bits: 0–20 length, **24 = source address fixed (fill)**, **26 = 32-bit
+/// units**, all other bits ignored. Getting those two bits backwards silently turns the
+/// sound driver's IWRAM copy into a fill, which is exactly the kind of bug this milestone's
+/// frame run exposes.
 fn cpu_set(cpu: &mut Cpu) {
     let source = cpu.regs[0];
     let destination = cpu.regs[1];
     let control = cpu.regs[2];
-    let word = control & (1 << 24) != 0;
-    let fixed = control & (1 << 26) != 0;
+    let word = control & (1 << 26) != 0;
+    let fixed = control & (1 << 24) != 0;
     let count = (control & 0x001F_FFFF) as usize;
+    let unit = if word { 4 } else { 2 };
     if word {
         let fixed_value = cpu.read32(source);
         for index in 0..count {
             let target = destination.wrapping_add((index as u32) * 4);
-            let unit = if fixed {
+            let value = if fixed {
                 fixed_value
             } else {
                 cpu.read32(source.wrapping_add((index as u32) * 4))
             };
-            cpu.write32(target, unit);
+            cpu.write32(target, value);
         }
     } else {
         let fixed_value = cpu.read16(source);
         for index in 0..count {
             let target = destination.wrapping_add((index as u32) * 2);
-            let unit = if fixed {
+            let value = if fixed {
                 fixed_value
             } else {
                 cpu.read16(source.wrapping_add((index as u32) * 2))
             };
-            cpu.write16(target, unit);
+            cpu.write16(target, value);
         }
     }
+    cpu.regs[0] = source.wrapping_add((count * unit) as u32);
+    cpu.regs[1] = destination.wrapping_add((count * unit) as u32);
 }
 
 /// `CpuFastSet`: copy or fill in 32-bit units.
+///
+/// The unit size is fixed at 32 bits; bit 24 selects a fixed source (fill).
 fn cpu_fast_set(cpu: &mut Cpu) {
     let source = cpu.regs[0];
     let destination = cpu.regs[1];
     let control = cpu.regs[2];
     let count = (control & 0x001F_FFFF) as usize;
-    let fixed = control & (1 << 26) != 0;
+    let fixed = control & (1 << 24) != 0;
     let value = cpu.read32(source);
     for index in 0..count {
         let target = destination.wrapping_add((index as u32) * 4);
@@ -256,6 +332,8 @@ fn cpu_fast_set(cpu: &mut Cpu) {
         };
         cpu.write32(target, unit);
     }
+    cpu.regs[0] = source.wrapping_add((count * 4) as u32);
+    cpu.regs[1] = destination.wrapping_add((count * 4) as u32);
 }
 
 /// `LZ77UnCompWram`/`LZ77UnCompVram`.
@@ -653,6 +731,47 @@ mod tests {
         assert!(super::call(&mut cpu, 0x0B, 0x0800_0000).is_ok());
         assert_eq!(cpu.read16(0x0200_0000), 0x1234);
         assert_eq!(cpu.read16(0x0200_0002), 0x5678);
+        assert_eq!(cpu.regs[0], 0x0300_0004, "CpuSet advances the source");
+        assert_eq!(cpu.regs[1], 0x0200_0004, "CpuSet advances the destination");
+    }
+
+    #[test]
+    fn cpu_set_bit_26_selects_32_bit_units() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        // The sound driver copies SoundMainRAM with control 0x04000200: 512 words.
+        cpu.write32(0x0300_1000, 0xDEAD_BEEF);
+        cpu.write32(0x0300_1004, 0xCAFE_1234);
+        cpu.regs[0] = 0x0300_1000;
+        cpu.regs[1] = 0x0300_1AA8;
+        cpu.regs[2] = 0x0400_0002;
+        assert!(super::call(&mut cpu, 0x0B, 0x0800_0000).is_ok());
+        assert_eq!(cpu.read32(0x0300_1AA8), 0xDEAD_BEEF);
+        assert_eq!(cpu.read32(0x0300_1AAC), 0xCAFE_1234);
+    }
+
+    #[test]
+    fn cpu_set_bit_24_selects_fill() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        cpu.write16(0x0300_0000, 0xABCD);
+        cpu.regs[0] = 0x0300_0000;
+        cpu.regs[1] = 0x0200_0000;
+        cpu.regs[2] = (1 << 24) | 3;
+        assert!(super::call(&mut cpu, 0x0B, 0x0800_0000).is_ok());
+        assert_eq!(cpu.read16(0x0200_0000), 0xABCD);
+        assert_eq!(cpu.read16(0x0200_0002), 0xABCD);
+        assert_eq!(cpu.read16(0x0200_0004), 0xABCD);
+    }
+
+    #[test]
+    fn cpu_fast_set_fills_from_bit_24() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        cpu.write32(0x0300_0000, 0x1122_3344);
+        cpu.regs[0] = 0x0300_0000;
+        cpu.regs[1] = 0x0200_0000;
+        cpu.regs[2] = (1 << 24) | 2;
+        assert!(super::call(&mut cpu, 0x0C, 0x0800_0000).is_ok());
+        assert_eq!(cpu.read32(0x0200_0000), 0x1122_3344);
+        assert_eq!(cpu.read32(0x0200_0004), 0x1122_3344);
     }
 
     #[test]
@@ -775,11 +894,60 @@ mod tests {
     }
 
     #[test]
-    fn halt_swis_stop_the_run() {
+    fn vblank_intr_wait_parks_until_vblank_then_returns() {
         let mut cpu = Cpu::new(vec![0; 0x10000]);
-        let stop = super::call(&mut cpu, 0x05, 0x0800_1234).expect_err("halts");
-        assert!(stop.is_halt());
-        assert_eq!(stop.address(), 0x0800_1234);
+        // The VBlank interrupt source is enabled in DISPSTAT.
+        cpu.write16(0x0400_0004, 0x0008);
+        // A stale VBlank request must be discarded before waiting, or the call would return
+        // without waiting at all.
+        cpu.bus.request_interrupt(0);
+        assert!(super::call(&mut cpu, 0x05, 0x0800_1234).is_ok());
+        assert!(
+            cpu.bus.cycles() >= 160 * 1232,
+            "the wait crossed into VBlank"
+        );
+        assert_eq!(
+            cpu.bus.read16(0x0400_0208) & 1,
+            1,
+            "IntrWait leaves IME set"
+        );
+    }
+
+    #[test]
+    fn intr_wait_honours_its_mask() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        cpu.write16(0x0400_0004, 0x0008 | 0x0010);
+        // Wait for HBlank only; VBlank fires first and must not satisfy the wait.
+        cpu.regs[0] = 0;
+        cpu.regs[1] = 2;
+        assert!(super::call(&mut cpu, 0x04, 0x0800_1234).is_ok());
+        assert!(cpu.bus.cycles() >= 1006, "HBlank was reached");
+        assert!(
+            cpu.bus.cycles() < 1232,
+            "the wait stopped on the first HBlank"
+        );
+        assert_eq!(cpu.regs[0], 0, "IntrWait does not write r0");
+    }
+
+    #[test]
+    fn halt_returns_after_an_enabled_interrupt() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        cpu.write16(0x0400_0200, 1); // IE: VBlank
+        cpu.write16(0x0400_0004, 0x0008);
+        assert!(super::call(&mut cpu, 0x02, 0x0800_1234).is_ok());
+        assert!(cpu.bus.in_vblank(), "halt woke on VBlank");
+    }
+
+    #[test]
+    fn soft_reset_asks_the_caller_to_restart() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        let stop = super::call(&mut cpu, 0x00, 0x0800_1234).expect_err("soft reset");
+        assert!(matches!(
+            stop,
+            super::Stop::SoftReset {
+                address: 0x0800_1234
+            }
+        ));
     }
 
     #[test]
