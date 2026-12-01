@@ -198,7 +198,8 @@ interpreter fallback is exercised by the Flash library's copied routine and by t
 interrupt dispatcher, both of which run during boot.
 
 Known limits carried into M5: IRQ timing is block-granular (no per-scanline PPU yet), the
-Huffman/BIOS HLE covers the formats this boot uses, and the split jump-table idiom
+BIOS HLE is cross-checked against GBATEK/mGBA for the single-buffer formats this path uses but
+does not cover the read-by-callback variants, and the split jump-table idiom
 `ldr r0,=table; lsl; add; ldr r0,[r0]; mov pc,r0` is still interpreted rather than statically
 resolved.
 

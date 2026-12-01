@@ -204,7 +204,15 @@ whose prose is easy to invert):
   one literal byte, a **one** bit means a run of `(first >> 4) + 3` bytes copied from
   `output - (raw12 + 1)`. The displacement is stored biased by one.
 * **RL** uses one flag byte per run: bits 0–6 are the length (literal length − 1, run
-  length − 3) and bit 7 selects literal (0) or repeated byte (1).
+  length − 3) and bit 7 selects literal (0) or repeated byte (1). The BIOS pads the
+  destination to a four-byte boundary with zeroes.
+* **BitUnPack** consumes source units from the **least significant** end of each source byte
+  (not the most significant end), and adds the info block's offset to non-zero units, or to
+  all units when bit 31 of the offset word is set.
+* **Huffman** stores `(tree table bytes − 1) / 2` in the byte after the header, then the tree
+  table, then the bitstream. Bits are MSB-first; four-bit units are packed into 32-bit words
+  low nibble first. The tree nodes are forward offsets with separate left/right terminal
+  flags.
 
 `Halt` and `IntrWait` are the ones to implement first: a wrong implementation hangs the
 console immediately. On this cartridge, however, the startup path and the main loop do not

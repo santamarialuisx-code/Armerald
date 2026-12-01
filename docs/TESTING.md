@@ -133,6 +133,15 @@ under a second. `gen/generated.rs` is only a preview written by `armerald emit`;
 script writes its own copy under `OUT_DIR` and caches it by `CODEGEN_VERSION` + ROM SHA-1 +
 options, so bump `CODEGEN_VERSION` whenever the emitted text changes.
 
+## BIOS HLE
+
+`crates/armerald-rt/src/bios.rs` carries unit tests with hand-built streams for the formats
+whose details are easy to get backwards: LZ77 flag polarity and biased displacement, RL run
+flags and word padding, Huffman tree/bitstream layout and low-nibble-first 4-bit packing, and
+BitUnPack's least-significant-first source units and zero-data offset flag. The formats were
+checked against GBATEK and mGBA's BIOS implementation; the boot trace exercises the subset the
+cartridge actually calls.
+
 ## Public test ROMs
 
 These suites are the standard way to validate an ARM7TDMI implementation. They are **not**

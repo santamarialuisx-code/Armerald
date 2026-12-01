@@ -114,6 +114,15 @@ generator plus runtime recompile and boot the cartridge. M4's measured acceptanc
 
 ### Fixed
 
+- **BIOS decompression formats.** Huffman used the wrong tree/bitstream offset and counted
+  four-bit output in nibbles instead of bytes; BitUnPack consumed source units most
+  significant first; RL did not zero-pad to a four-byte boundary; the Diff filters did not
+  align the header read. All four now follow the mGBA/GBATEK behaviour and are covered by
+  synthetic streams in `bios.rs`.
+- **A dump from a different revision is refused at load time.** `emerald-gen` compares the
+  image's SHA-1 with the one baked into the generated module and returns
+  `BootError::Revision` instead of running mismatched code; the guard has a test.
+
 - The reset vector is now required to be an **unconditional** ARM branch (`0xEA…`). The
   loader previously checked only bits 27:24, so a conditional branch or `bl` at offset 0
   was accepted and decoded as if it were a plain `b`.
