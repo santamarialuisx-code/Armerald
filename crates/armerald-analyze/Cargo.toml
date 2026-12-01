@@ -8,7 +8,12 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+armerald-arm.workspace = true
+armerald-core.workspace = true
 serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
 
 [dev-dependencies]
 serde_json.workspace = true

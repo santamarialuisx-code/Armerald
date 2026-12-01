@@ -30,8 +30,8 @@ mod format;
 pub use condition::Condition;
 pub use decode::{DecodeError, Decoded, Mode, decode, decode_arm, decode_thumb};
 pub use instruction::{
-    Addressing, AluOp, BlockMode, BlockTransfer, DataProcessing, HalfwordKind, HalfwordOffset,
-    HalfwordTransfer, Instruction, Multiply, MultiplyLong, Op, Operand2, PsrOperand, Shift,
-    ShiftAmount, ShiftKind, SingleTransfer,
+    Addressing, AluOp, BlockMode, BlockTransfer, CoprocessorOp, DataProcessing, ExtensionKind,
+    HalfwordKind, HalfwordOffset, HalfwordTransfer, Instruction, Multiply, MultiplyLong, Op,
+    Operand2, PsrOperand, Shift, ShiftAmount, ShiftKind, SingleTransfer,
 };
 pub use register::Reg;

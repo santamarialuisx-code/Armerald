@@ -13,6 +13,7 @@ authors = ["Armerald contributors"]
 # --- internal crates -------------------------------------------------------
 armerald-core = { path = "crates/armerald-core", version = "0.1.0" }
 armerald-arm = { path = "crates/armerald-arm", version = "0.1.0" }
+armerald-analyze = { path = "crates/armerald-analyze", version = "0.1.0" }
 armerald-hw = { path = "crates/armerald-hw", version = "0.1.0" }
 
 # --- external crates, pinned to exact versions -----------------------------
