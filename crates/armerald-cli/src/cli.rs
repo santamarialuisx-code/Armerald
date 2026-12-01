@@ -50,6 +50,41 @@ pub enum Command {
         #[arg(long, default_value_t = 20)]
         count: usize,
     },
+
+    /// Discover functions, classify bytes and write the coverage report.
+    #[command(name = "analyze")]
+    Analyze {
+        /// Cartridge image (`.gba`) to analyse.
+        rom: PathBuf,
+
+        /// Directory that receives `symbols.json` and `coverage.md`.
+        #[arg(long, default_value = "gen")]
+        out: PathBuf,
+
+        /// Symbol overlay to apply. Defaults to `symbols.toml` when that file exists.
+        #[arg(long)]
+        symbols: Option<PathBuf>,
+
+        /// Do not apply a symbol overlay.
+        #[arg(long)]
+        no_symbols: bool,
+
+        /// Do not expand function-pointer tables found in referenced data.
+        #[arg(long)]
+        no_pointer_tables: bool,
+
+        /// Do not treat literal-pool code pointers as function entries.
+        #[arg(long)]
+        no_literal_pointers: bool,
+
+        /// Do not resolve ARM jump tables.
+        #[arg(long)]
+        no_jump_tables: bool,
+
+        /// Bound on basic blocks explored from one root.
+        #[arg(long, value_parser = clap::value_parser!(usize))]
+        max_blocks_per_root: Option<usize>,
+    },
 }
 
 /// Instruction set state as accepted on the command line.
@@ -88,6 +123,7 @@ mod tests {
     use super::{Cli, Command, ModeArgument, parse_address};
     use armerald_arm::Mode;
     use clap::Parser as _;
+    use std::path::PathBuf;
 
     #[test]
     fn addresses_accept_decimal_and_hexadecimal() {
@@ -128,5 +164,70 @@ mod tests {
         assert_eq!(rom.to_string_lossy(), "cart.gba");
         assert!(json);
         assert_eq!(cli.verbose, 0);
+    }
+
+    #[test]
+    fn analyze_defaults_enable_the_validated_heuristics() {
+        let cli = Cli::try_parse_from(["armerald", "analyze", "cart.gba"]).expect("parses");
+        let Command::Analyze {
+            out,
+            symbols,
+            no_symbols,
+            no_pointer_tables,
+            no_literal_pointers,
+            no_jump_tables,
+            max_blocks_per_root,
+            ..
+        } = cli.command
+        else {
+            panic!("expected the analyze subcommand");
+        };
+        assert_eq!(out, PathBuf::from("gen"));
+        assert!(symbols.is_none());
+        assert!(!no_symbols);
+        assert!(!no_pointer_tables);
+        assert!(!no_literal_pointers);
+        assert!(!no_jump_tables);
+        assert!(max_blocks_per_root.is_none());
+    }
+
+    #[test]
+    fn analyze_accepts_every_knob() {
+        let cli = Cli::try_parse_from([
+            "armerald",
+            "analyze",
+            "cart.gba",
+            "--out",
+            "out",
+            "--symbols",
+            "names.toml",
+            "--no-symbols",
+            "--no-pointer-tables",
+            "--no-literal-pointers",
+            "--no-jump-tables",
+            "--max-blocks-per-root",
+            "7",
+        ])
+        .expect("parses");
+        let Command::Analyze {
+            out,
+            symbols,
+            no_symbols,
+            no_pointer_tables,
+            no_literal_pointers,
+            no_jump_tables,
+            max_blocks_per_root,
+            ..
+        } = cli.command
+        else {
+            panic!("expected the analyze subcommand");
+        };
+        assert_eq!(out, PathBuf::from("out"));
+        assert_eq!(
+            symbols.map(|path| path.to_string_lossy().into_owned()),
+            Some("names.toml".to_owned())
+        );
+        assert!(no_symbols && no_pointer_tables && no_literal_pointers && no_jump_tables);
+        assert_eq!(max_blocks_per_root, Some(7));
     }
 }
