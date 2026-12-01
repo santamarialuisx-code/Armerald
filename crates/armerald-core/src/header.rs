@@ -146,8 +146,9 @@ pub fn complement_check(image: &[u8]) -> u8 {
 /// The cartridge entry is always an unconditional ARM `B` placed at `0x08000000`, so the
 /// target is `0x08000000 + 8 + sign_extend(imm24) << 2`.
 fn decode_entry_point(opcode: u32) -> Result<u32, RomError> {
-    // `cond = 0b1110`, `101`, `L = 0`: exactly an unconditional branch.
-    if (opcode & 0x0F00_0000) != 0x0A00_0000 {
+    // `cond = 0b1110` (always), `101` (branch), `L = 0` (no link): bits 31:24 are `0xEA`.
+    // A conditional branch or `bl` at offset 0 is not a reset vector the CPU can run.
+    if (opcode & 0xFF00_0000) != 0xEA00_0000 {
         return Err(RomError::InvalidEntryPoint { opcode });
     }
 
@@ -231,6 +232,10 @@ mod tests {
         assert!(decode_entry_point(0xE3A0_0000).is_err());
         // A link branch is not a valid entry point either.
         assert!(decode_entry_point(0xEB00_0000).is_err());
+        // Conditional branches share opcode `101` but cannot be the reset vector: the
+        // condition flags are not under the cartridge's control at reset.
+        assert!(decode_entry_point(0x0A00_007F).is_err(), "b<eq>");
+        assert!(decode_entry_point(0x1A00_007F).is_err(), "b<ne>");
     }
 
     #[test]
