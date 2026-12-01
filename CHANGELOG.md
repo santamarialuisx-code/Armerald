@@ -6,6 +6,44 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+Milestone M2: the decoder now covers the whole ARMv4T instruction set.
+
+### Added
+
+- **Complete ARMv4 / Thumb-1 coverage.** ARM: `swp`/`swpb`, `cdp`, `mcr`/`mrc`, `ldc`/`stc`,
+  and every remaining data-processing/transfer corner (`msr` register and immediate forms,
+  rotated immediates, `rrx`, register-specified shifts). Thumb-1: `sxth`/`sxtb`/`uxth`/`uxtb`,
+  `push`/`pop` register lists, `add`/`sub sp`, all ALU operations, both load/store families.
+- **Explicit undefined-encoding handling.** `Op::Unsupported` became `Op::Undefined`: reserved
+  patterns and ARMv5+ instructions (`blx` both forms, `clz`, `ldrd`/`strd`, `rev`/`rev16`/
+  `revsh`, `bkpt`, `mcrr`/`mrrc`, comparisons without `S`) keep their raw bits instead of
+  being decoded as something plausible.
+- **Golden snapshots** of the disassembler over hand-encoded blocks covering every class,
+  plus a deterministic arbitrary-data block (`crates/armerald-arm/tests/snapshots/`), with
+  `ARMERALD_UPDATE_SNAPSHOTS=1` to regenerate them.
+- **Real-image test harness**: walks the first 64 KiB of the cartridge in both instruction
+  sets without panicking and asserts the documented entry point; skips cleanly when no
+  image is available.
+- **Public test ROM harness** for `test-roms/` (git-ignored): *gba-tests*, *ARMWrestler* and
+  the *mGBA suite* are decoded end-to-end once dropped in place.
+- **`docs/TESTING.md`**: the layered test strategy, how to obtain and use the public suites,
+  and the differential-testing procedure.
+
+### Changed
+
+- The ARM register-form decoder now follows the ARM ARM decode table order, so `mul`/`mla`,
+  multiply-long, `swp`, `mrs`/`msr` and the halfword family can no longer shadow each other.
+- Comparison mnemonics require `S`; the reserved encodings without it are reported as
+  undefined instead of rendering a misleading `cmp`.
+
+### Fixed
+
+- Thumb format 1 decoded the shift source from `Rd` instead of `Rs`.
+- ARM single data transfers read bit 25 with the wrong polarity (a literal load such as
+  `ldr r1, [pc, #0x10]` decoded as a register offset).
+- Empty `msr` write masks and `ldrsb`/`ldrsh`-shaped encodings with the load bit clear are
+  now rejected instead of being rendered as valid stores.
+
 ## [0.1.0] - 2026-11-30
 
 Phase 0 + Phase 1: the project exists, compiles, is tested, and can already inspect the real
@@ -26,8 +64,8 @@ cartridge.
 - **`armerald-arm`** — ARMv4T instruction model (`Instruction { condition, op }`) and
   decoders for ARM and Thumb-1 covering data processing, branches, `bx`, single/halfword/
   block transfers, multiplies, `mrs`/`msr` and `swi`; text rendering in canonical lowercase
-  assembly; unsupported encodings are preserved as `Op::Unsupported` instead of being
-  guessed.
+  assembly; encodings that are not legal ARMv4T are preserved as `Op::Undefined` instead of
+  being guessed.
 - **`armerald-cli`** — the `armerald` binary with `rom-info` (table or `--json`) and
   `disasm` (`--mode arm|thumb`, `--addr`, `--count`), including interworking normalisation
   for odd Thumb addresses.

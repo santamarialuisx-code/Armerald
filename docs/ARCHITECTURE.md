@@ -138,10 +138,17 @@ These choices are load-bearing for M2/M3 snapshots, so they are written down her
 * **Register lists are expanded.** `{r4, r5, lr}` rather than `{r4-r5, lr}`.
 * **Immediates**: `#0`…`#9` in decimal, `#0x10` and above in hexadecimal. Shift amounts are
   always decimal (`lsl #16`).
-* **Nothing is guessed.** Encodings outside the implemented set become
-  `Op::Unsupported { raw }` with the raw bits preserved; the disassembler prints
-  `(unsupported 0x…)`. A wrong instruction is worse than a visible gap. M2 fills the gaps
-  and the test suite must keep the "never decode to something wrong" property.
+* **Nothing is guessed.** An encoding that is not a legal ARMv4T instruction — reserved
+  patterns, and everything ARMv5 or later added (`blx`, `clz`, `ldrd`/`strd`, `rev`, `bkpt`,
+  …) — decodes to `Op::Undefined { raw }` with the raw bits preserved, and the disassembler
+  prints `(undefined 0x…)`. A wrong instruction is worse than a visible gap: the analyzer
+  uses "this range is not code" as a data-vs-code signal.
+* **Coprocessor encodings are decoded.** The ARM7TDMI exposes the coprocessor interface even
+  though the GBA wires nothing to it, so `cdp`, `mcr`/`mrc` and `ldc`/`stc` are represented
+  rather than treated as data.
+* **Golden snapshots are plain text.** `crates/armerald-arm/tests/snapshots/*.txt` are
+  compared by the test itself; the available snapshot crates depend on `tempfile`, which
+  brings back `windows-sys` and the `dlltool` requirement described in §5.
 
 ---
 
@@ -174,7 +181,6 @@ crate actually uses them (Cargo warns about unused workspace dependencies):
 | Crate | Version | Needed by |
 | --- | --- | --- |
 | `toml` | `=1.2.3` | M3, reading `symbols.toml` |
-| `insta` | `=1.49.0` | M2, disassembler snapshots |
 | `bitflags` | `=2.13.2` | M5, typed I/O registers |
 | `bytemuck` | `=1.25.2` | M5, framebuffer transfer |
 | `winit` | `=0.30.13` | M5, window and input |
@@ -192,4 +198,7 @@ crate actually uses them (Cargo warns about unused workspace dependencies):
 * `symbols.toml` (versioned) is the editable overlay that gives generated names
   (`sub_08000204`) human names. See the file for the format.
 * `docs/` is the source of truth: `ROM.md` for the dump, `HARDWARE.md` for the machine,
-  `ROADMAP.md` for milestones, `LEGAL.md` for scope.
+  `TESTING.md` for how the layers are validated, `ROADMAP.md` for milestones, `LEGAL.md` for
+  scope.
+* `test-roms/` holds public CPU test ROMs you download yourself. It is git-ignored for the
+  same reason the cartridge is: they are not ours to redistribute.

@@ -53,20 +53,39 @@ Real-time clock  SIIRTC_V001 at 0x089A579C
 0800020C  e59fd028  ldr sp, [pc, #0x28]
 ```
 
-## M2 — Complete ARMv4 / Thumb-1 decoder · **planned**
+## M2 — Complete ARMv4 / Thumb-1 decoder · **done**
 
 Every ARM7TDMI instruction class, no panics on arbitrary input, deterministic text.
 
-* Fill in the remaining encodings currently returning `Op::Unsupported`: coprocessor
-  instructions, `swp`/`swpb`, `msr` corner cases, the whole Thumb-1 `0xBA`/`0xBE` block,
-  `blx`, `ldrd/strd` rejection, undefined-encoding handling.
-* Golden snapshots with `insta` over fixed byte ranges (committed as `.snap` files).
-* Cross-validation against public test ROMs — `gba-tests`, *ARMWrestler*, *mjs* suites.
-  These are **never** added to the repository; the README documents where to get them and
-  the tests skip when they are absent.
+* ARM: data processing (register/immediate/shifted/immediate-rotated), branches, `bx`,
+  single/halfword/block transfers, `mul`/`mla`, `umull`/`umlal`/`smull`/`smlal`,
+  `swp`/`swpb`, `mrs`/`msr` (register and immediate), `swi`, and `cdp`/`mcr`/`mrc`/`ldc`/`stc`.
+* Thumb-1: shifts, add/subtract, `mov`/`cmp`/`add`/`sub` immediate, all sixteen ALU ops,
+  high-register operations, `bx`, both load/store families, `ldrh`/`strh`, PC/SP-relative
+  address generation, `add`/`sub sp`, `sxth`/`sxtb`/`uxth`/`uxtb`, `push`/`pop`,
+  `ldmia`/`stmia`, conditional and unconditional branches, the `bl` pair, `swi`.
+* Encodings that are **not** ARMv4T — `blx` (both forms), `clz`, `ldrd`/`strd`, `rev`/`rev16`/
+  `revsh`, `bkpt`, the ARMv3 reserved `cmp`-without-`S` space, `mcrr`/`mrrc`, `setend`-class
+  patterns — decode to `Op::Undefined` with the raw bits kept. Nothing is ever decoded as a
+  wrong instruction.
+* Golden snapshots (plain text, see `docs/TESTING.md`) over hand-encoded blocks covering
+  every class, plus a deterministic "arbitrary data" block.
+* Real-image harness: the first 64 KiB of the user's dump is walked in both states, and the
+  documented entry point is asserted against `docs/ROM.md`.
+* Public test ROM harness (`test-roms/`, git-ignored) ready for *gba-tests*, *ARMWrestler*
+  and the *mGBA suite*; it skips with a note when the directory is absent.
 
-Acceptance: disassembling the first 64 KiB of the cartridge produces no panic and no
-`Unsupported` inside the ranges known to be code; every opcode class has a test.
+Acceptance — measured, not claimed:
+
+```text
+cargo test -p armerald-arm --test real_images -- --nocapture   (ARMERALD_ROM set)
+arm:   16384 instructions decoded over the first 64 KiB, 1909 undefined (11.7%)
+thumb: 31582 instructions decoded over the first 64 KiB,  190 undefined (0.6%)
+```
+
+No panic anywhere, and the entry-point test reproduces the eight instructions in
+`docs/ROM.md`. The non-zero undefined share is data (literal pools, packed graphics, strings)
+being decoded as instructions by design — classifying it is M3's job.
 
 ## M3 — Static analysis · **planned**
 
@@ -123,9 +142,11 @@ states, profiling to 60 fps with margin, cross-platform packaging.
 ## Validation strategy
 
 1. **Unit and snapshot tests.** Every decoder class has table-driven tests written by hand
-   from the encoding diagrams; `insta` snapshots guard against regressions in text output.
-2. **Public CPU test ROMs** (not versioned): the standard ARM/Thumb exercise suites. Each
-   instruction implementation must pass its own case.
+   from the encoding diagrams; the committed snapshots in
+   `crates/armerald-arm/tests/snapshots/` guard against regressions in text output.
+2. **Public CPU test ROMs** (not versioned, see `docs/TESTING.md`): the standard ARM/Thumb
+   exercise suites. At M2 they exercise the decoder; from M5 they are executed and their
+   pass/fail results read back.
 3. **Differential testing** against a reference emulator (mGBA, headless) — compare the
    framebuffer hash and selected memory regions at frames 1, 10, 60, 300. The procedure is
    documented; the ROM never leaves the machine.

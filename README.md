@@ -18,15 +18,17 @@ DMA, interrupts, Flash save, real-time clock).
 | --- | --- | --- |
 | M0 | Workspace, toolchain, CI | ✅ done |
 | M1 | Loader, `rom-info`, ARM/Thumb disassembler | ✅ done |
-| M2 | Complete ARMv4 / Thumb-1 decoder | ⏳ planned |
+| M2 | Complete ARMv4 / Thumb-1 decoder | ✅ done |
 | M3 | Static analysis, function discovery | ⏳ planned |
 | M4 | Rust code generation | ⏳ planned |
 | M5 | Hardware runtime (PPU, IRQ, DMA, BIOS HLE) | ⏳ planned |
 | M6 | Playable: title → intro → first battle, save/load | ⏳ planned |
 | M7 | Audio, input, save states, packaging | ⏳ planned |
 
-Phase 1 ships the skeleton: every crate exists, `rom-info` and `disasm` work against the real
-cartridge, and the test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+M0–M2 are done: every crate exists, `rom-info` and `disasm` work against the real cartridge,
+the ARMv4T decoder is complete (undecodable encodings are reported as `undefined`, never
+guessed), the test suite is green and golden snapshots guard the disassembly text. See
+[`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Requirements
 
@@ -121,8 +123,22 @@ cargo clippy --all-targets --workspace -- -D warnings
 cargo test --workspace
 ```
 
-CI runs the same three checks on Linux and Windows. Tests never need the cartridge: the
-loader is exercised with a synthetic 16 MiB fixture generated in the test itself.
+CI runs the same three checks on Linux and Windows. The suite never needs the cartridge: the
+loader is exercised with a synthetic 16 MiB fixture and the disassembler with hand-encoded
+blocks. Two extra layers light up when the files are present:
+
+```powershell
+# Walk the first 64 KiB of your own dump in both instruction sets.
+$env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+cargo test -p armerald-arm --test real_images -- --nocapture
+
+# Regenerate the disassembler golden files after an intentional change.
+$env:ARMERALD_UPDATE_SNAPSHOTS = "1"
+cargo test -p armerald-arm --test disassembler_snapshots
+```
+
+Public CPU test ROMs (*gba-tests*, *ARMWrestler*, the *mGBA suite*) can be dropped into the
+git-ignored `test-roms/` directory; see [`docs/TESTING.md`](docs/TESTING.md).
 
 ## Documentation
 
@@ -131,6 +147,7 @@ loader is exercised with a synthetic 16 MiB fixture generated in the test itself
   problems, decoder conventions.
 * [`docs/HARDWARE.md`](docs/HARDWARE.md) — memory map, PPU/APU/DMA/IRQ, Flash and SII clock.
 * [`docs/ROADMAP.md`](docs/ROADMAP.md) — milestones, acceptance criteria, validation.
+* [`docs/TESTING.md`](docs/TESTING.md) — test layers, golden snapshots, public test ROMs.
 * [`docs/LEGAL.md`](docs/LEGAL.md) — scope, trademarks, credits.
 
 ## Legal

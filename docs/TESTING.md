@@ -1,0 +1,101 @@
+# Testing
+
+Armerald is a recompiler: a wrong instruction does not crash, it produces subtly wrong
+native code three milestones later. The test strategy is therefore layered, and each layer
+answers a different question.
+
+| Layer | Question it answers | Where |
+| --- | --- | --- |
+| Unit tests | Does this encoding decode to the documented instruction? | `#[cfg(test)]` in every crate |
+| Golden snapshots | Did the *text* of any instruction change? | `crates/armerald-arm/tests/snapshots/` |
+| Real cartridge scan | Does the decoder survive 64 KiB of real code and data without panicking? | `crates/armerald-arm/tests/real_images.rs` |
+| Public test ROMs | Does the decoder survive *other people's* code? | same file, `test-roms/` |
+| Differential runs (M5+) | Does the emulated machine match a reference emulator? | planned |
+| Determinism | Same input, same frame hash? | planned |
+
+Nothing here is allowed to put a cartridge image or extracted game content in the
+repository. Tests either synthesise their bytes or skip.
+
+---
+
+## Running the suite
+
+```powershell
+cargo test --workspace                              # everything that does not need a ROM
+cargo clippy --all-targets --workspace -- -D warnings
+cargo fmt --all -- --check
+```
+
+## Golden snapshots
+
+`crates/armerald-arm/tests/disassembler_snapshots.rs` decodes hand-encoded blocks covering
+every instruction class and compares the rendered text against committed `.txt` files. A
+change in formatting or decoding shows up as a readable line diff.
+
+* **Review the diff before updating.** A snapshot update is a behavioural commit.
+* Regenerate after an intentional change:
+
+  ```powershell
+  $env:ARMERALD_UPDATE_SNAPSHOTS = "1"
+  cargo test -p armerald-arm --test disassembler_snapshots
+  Remove-Item Env:\ARMERALD_UPDATE_SNAPSHOTS
+  ```
+
+Plain files are used instead of a snapshot crate because the available ones depend on
+`tempfile`/`console`, which pull `windows-sys` and therefore `dlltool` on a windows-gnu
+toolchain (see `docs/ARCHITECTURE.md`, "Dependencies and toolchain policy").
+
+## The real cartridge
+
+Two tests in `crates/armerald-arm/tests/real_images.rs` use your own dump when it is
+available and **skip with a note** when it is not:
+
+```powershell
+$env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+cargo test -p armerald-arm --test real_images -- --nocapture
+```
+
+* `first_64_kib_of_the_cartridge_decodes_without_panicking` walks the first 64 KiB in ARM
+  and Thumb state and prints how many instructions and how many undefined encodings it saw.
+  This is the M2 acceptance criterion (no panic, no crash on data).
+  Measured on the Spanish dump: **ARM 16 384 instructions / 11.7 % undefined**, **Thumb
+  31 582 instructions / 0.6 % undefined** — the ARM number is high because a flat walk
+  decodes literal pools and packed data as if they were code, which is exactly what the
+  analyzer (M3) has to sort out.
+* `entry_point_matches_the_documented_dump` asserts the eight instructions at `0x08000204`
+  against `docs/ROM.md`, so the dossier and the decoder cannot drift apart.
+
+## Public test ROMs
+
+These suites are the standard way to validate an ARM7TDMI implementation. They are **not**
+vendored here and never will be: download them yourself and drop the `.gba` files into
+`test-roms/` (git-ignored).
+
+| Suite | Covers | Where to get it |
+| --- | --- | --- |
+| *gba-tests* | ARM, Thumb, BIOS, memory, save, PPU behaviour | `https://github.com/jsmolka/gba-tests` |
+| *ARMWrestler* | ARM/Thumb instruction edge cases | `https://github.com/endrift/ARMWrestler` |
+| *mGBA test suite* | Deep CPU/PPU/audio behaviour, with pass/fail screens | `https://github.com/mgba-emu/suite` |
+
+At **M2** they are used as decoder fodder: `public_test_roms_decode_without_panicking` walks
+up to 1 MiB of each image in both instruction sets and fails on any panic. At **M5** the same
+files become execution tests — the runtime boots them and reads the pass/fail result the
+suite writes to memory or displays.
+
+## Differential testing (from M5)
+
+The reference is mGBA in headless mode. The procedure, kept out of the repository because it
+needs the cartridge and the emulator:
+
+1. Run the recompiled build and mGBA from the same reset state.
+2. Capture the framebuffer hash and a set of memory regions (IWRAM, EWRAM, OAM, palette) at
+   frames 1, 10, 60 and 300.
+3. Compare. Any mismatch is bisected with the trace log.
+
+The cartridge never leaves the machine, and nothing from these runs is committed.
+
+## Determinism
+
+From M5 on: same input → same frame hash, every run. No wall-clock, no unseeded randomness,
+no threads in the PPU hot path unless determinism is demonstrated. The RTC is seeded from the
+runtime configuration, not from the host clock.
