@@ -31,6 +31,9 @@ Milestone M2: the decoder now covers the whole ARMv4T instruction set.
 
 ### Changed
 
+- `rom-info` now reports the **header type** bytes (fixed value `0x96`, main unit code,
+  device type) in both the table and `--json`, so the report covers every field the brief
+  lists.
 - The ARM register-form decoder now follows the ARM ARM decode table order, so `mul`/`mla`,
   multiply-long, `swp`, `mrs`/`msr` and the halfword family can no longer shadow each other.
 - Comparison mnemonics require `S`; the reserved encodings without it are reported as

@@ -25,6 +25,12 @@ pub struct Report {
     pub maker_code: String,
     /// Software revision.
     pub version: u8,
+    /// Fixed `0x96` marker byte at offset `0xB2`.
+    pub fixed_value: u8,
+    /// Main unit code at offset `0xB3`.
+    pub main_unit_code: u8,
+    /// Device type at offset `0xB4`.
+    pub device_type: u8,
     /// Complement check as stored.
     pub header_checksum: u8,
     /// Complement check recomputed from the header.
@@ -59,6 +65,9 @@ impl Report {
             game_code: header.game_code.clone(),
             maker_code: header.maker_code.clone(),
             version: header.software_version,
+            fixed_value: header.fixed_value,
+            main_unit_code: header.main_unit_code,
+            device_type: header.device_type,
             header_checksum: header.header_checksum,
             header_checksum_computed: header.header_checksum_computed,
             header_checksum_valid: header.header_checksum_valid(),
@@ -108,6 +117,13 @@ impl Report {
             ("Game code", format!("{:?}", self.game_code)),
             ("Maker code", format!("{:?}", self.maker_code)),
             ("Version", format!("0x{:02x}", self.version)),
+            (
+                "Header type",
+                format!(
+                    "fixed value 0x{:02x}, main unit 0x{:02x}, device type 0x{:02x}",
+                    self.fixed_value, self.main_unit_code, self.device_type
+                ),
+            ),
             ("Header checksum", checksum),
             ("Entry point", format!("0x{:08X}", self.entry_point)),
             ("Nintendo logo", logo),
@@ -182,6 +198,69 @@ mod tests {
         assert_eq!(human_size(64 * 1024), "64 KiB");
         assert_eq!(human_size(512), "512 B");
         assert_eq!(human_size(1_500_000), "1500000 B");
+    }
+
+    /// A report with every field filled in, for the table-rendering tests.
+    fn sample_report() -> super::Report {
+        super::Report {
+            file: "cart.gba".to_owned(),
+            size_bytes: 16 * 1024 * 1024,
+            size: "16 MiB".to_owned(),
+            sha1: "0".repeat(40),
+            title: "POKEMON EMER".to_owned(),
+            game_code: "BPES".to_owned(),
+            maker_code: "01".to_owned(),
+            version: 0,
+            fixed_value: 0x96,
+            main_unit_code: 0x00,
+            device_type: 0x00,
+            header_checksum: 0x64,
+            header_checksum_computed: 0x64,
+            header_checksum_valid: true,
+            entry_point: 0x0800_0204,
+            nintendo_logo_sha1: "1".repeat(40),
+            nintendo_logo_valid: true,
+            save_type: "Flash 1 Mbit (128 KiB)".to_owned(),
+            save_signature: Some("FLASH1M_V103 at 0x089A5674".to_owned()),
+            rtc_signature: Some("SIIRTC_V001 at 0x089A579C".to_owned()),
+        }
+    }
+
+    #[test]
+    fn header_type_row_reports_the_structural_bytes() {
+        let rows = sample_report().rows();
+        let header_type = rows
+            .iter()
+            .find_map(|(label, value)| (*label == "Header type").then_some(value.as_str()))
+            .expect("the report must expose the header type");
+
+        assert_eq!(
+            header_type,
+            "fixed value 0x96, main unit 0x00, device type 0x00"
+        );
+    }
+
+    #[test]
+    fn table_covers_every_field_the_brief_requires() {
+        let rows = sample_report().rows();
+        let labels: Vec<&str> = rows.iter().map(|(label, _)| *label).collect();
+
+        for required in [
+            "Size",
+            "SHA-1",
+            "Title",
+            "Game code",
+            "Maker code",
+            "Version",
+            "Entry point",
+            "Header type",
+            "Header checksum",
+        ] {
+            assert!(
+                labels.contains(&required),
+                "the rom-info table must report {required}"
+            );
+        }
     }
 
     #[test]

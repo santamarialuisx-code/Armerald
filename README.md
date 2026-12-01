@@ -62,6 +62,7 @@ guessed), the test suite is green and golden snapshots guard the disassembly tex
    Game code        "BPES"
    Maker code       "01"
    Version          0x00
+   Header type      fixed value 0x96, main unit 0x00, device type 0x00
    Header checksum  0x64 (valid)
    Entry point      0x08000204
    Nintendo logo    present (sha1 17daa0fec02fc33c0f6abb549a8b80b6613b48ee)
