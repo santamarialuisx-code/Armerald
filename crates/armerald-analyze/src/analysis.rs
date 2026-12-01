@@ -238,8 +238,14 @@ impl InstructionAt {
 /// Why a basic block stopped.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Terminator {
-    /// A return: `bx lr`, `pop {pc}`, `mov pc, lr`, `subs pc, lr, #4`.
+    /// An unconditional return: `bx lr`, `pop {pc}`, `mov pc, lr`, `subs pc, lr, #4`.
     Return,
+    /// A conditional return: the return happens when the instruction's condition holds,
+    /// otherwise execution falls through to the next instruction.
+    ConditionalReturn {
+        /// Address of the instruction after the conditional return.
+        fallthrough: u32,
+    },
     /// An unconditional direct branch.
     Branch {
         /// Absolute target.
@@ -1523,8 +1529,14 @@ impl<'rom> Engine<'rom> {
             Op::Branch { target, link } => {
                 if link {
                     let return_address = address.wrapping_add(u32::from(size));
+                    // Thumb `bl` marks the return address as Thumb in bit 0 of LR.
+                    let link_value = if mode == Mode::Thumb {
+                        return_address | 1
+                    } else {
+                        return_address
+                    };
                     if instruction.condition.is_always() {
-                        known[Reg::LR.index()] = Some(return_address);
+                        known[Reg::LR.index()] = Some(link_value);
                     } else {
                         known[Reg::LR.index()] = None;
                     }
@@ -1581,9 +1593,16 @@ impl<'rom> Engine<'rom> {
             Op::HalfwordTransfer(transfer) => {
                 self.step_halfword_transfer(address, mode, instruction, transfer, known)
             }
-            Op::BlockTransfer(transfer) => {
-                self.step_block_transfer(function_index, address, instruction, transfer, known)
-            }
+            Op::BlockTransfer(transfer) => self.step_block_transfer(
+                function_index,
+                address,
+                mode,
+                size,
+                instruction,
+                transfer,
+                known,
+                successors,
+            ),
             Op::Multiply(multiply) => {
                 let pc = pc_value(address, mode);
                 let definite = instruction.condition.is_always();
@@ -1666,7 +1685,7 @@ impl<'rom> Engine<'rom> {
         successors: &mut Vec<Successor>,
     ) -> Step {
         if rm == Reg::LR {
-            return Step::Terminate(Terminator::Return);
+            return self.return_terminator(instruction, address, size, mode, successors);
         }
         let function_address = self.functions[function_index].address;
         let Some(target) = known[rm.index()] else {
@@ -1717,13 +1736,13 @@ impl<'rom> Engine<'rom> {
                     shift: None
                 }
             ) {
-                return Step::Terminate(Terminator::Return);
+                return self.return_terminator(instruction, address, size, mode, successors);
             }
             if data.op == AluOp::Sub
                 && data.rn == Reg::LR
                 && matches!(data.operand2, Operand2::Immediate(4))
             {
-                return Step::Terminate(Terminator::Return);
+                return self.return_terminator(instruction, address, size, mode, successors);
             }
         }
 
@@ -1737,7 +1756,7 @@ impl<'rom> Engine<'rom> {
                 }
             )
         {
-            return Step::Terminate(Terminator::Return);
+            return self.return_terminator(instruction, address, size, mode, successors);
         }
 
         // `add pc, pc, rN, lsl #2`: a table of branch instructions rooted at pc + 8.
@@ -1893,13 +1912,17 @@ impl<'rom> Engine<'rom> {
         Step::Continue
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn step_block_transfer(
         &mut self,
         function_index: usize,
         address: u32,
+        mode: Mode,
+        size: u8,
         instruction: &Instruction,
         transfer: BlockTransfer,
         known: &mut [Option<u32>; 16],
+        successors: &mut Vec<Successor>,
     ) -> Step {
         let function_address = self.functions[function_index].address;
         if transfer.load {
@@ -1910,7 +1933,7 @@ impl<'rom> Engine<'rom> {
             }
             if transfer.registers & (1 << 15) != 0 {
                 if transfer.psr_or_user || transfer.base == Reg::SP {
-                    return Step::Terminate(Terminator::Return);
+                    return self.return_terminator(instruction, address, size, mode, successors);
                 }
                 self.push_unresolved(
                     address,
@@ -2008,6 +2031,24 @@ impl<'rom> Engine<'rom> {
                 kind: EdgeKind::Fallthrough,
             });
         }
+    }
+
+    /// Builds the terminator of a return instruction, keeping the fall-through edge when
+    /// the return is conditional (`bxne lr`, `popne {pc}`, `movne pc, lr`).
+    fn return_terminator(
+        &mut self,
+        instruction: &Instruction,
+        address: u32,
+        size: u8,
+        mode: Mode,
+        successors: &mut Vec<Successor>,
+    ) -> Step {
+        if instruction.condition.is_always() {
+            return Step::Terminate(Terminator::Return);
+        }
+        let fallthrough = address.wrapping_add(u32::from(size));
+        self.push_fallthrough(instruction, address, size, mode, successors);
+        Step::Terminate(Terminator::ConditionalReturn { fallthrough })
     }
 
     /// Resolves a jump through a register to a constant address.
