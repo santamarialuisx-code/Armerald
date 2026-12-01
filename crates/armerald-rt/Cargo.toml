@@ -1,0 +1,12 @@
+[package]
+name = "armerald-rt"
+description = "Hardware runtime (bus, PPU, APU, DMA, timers, IRQ, BIOS HLE, save, RTC)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+armerald-hw.workspace = true
+tracing.workspace = true
