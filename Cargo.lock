@@ -49,6 +49,7 @@ dependencies = [
  "anyhow",
  "armerald-analyze",
  "armerald-arm",
+ "armerald-codegen",
  "armerald-core",
  "clap",
  "serde",
@@ -60,6 +61,12 @@ dependencies = [
 [[package]]
 name = "armerald-codegen"
 version = "0.1.0"
+dependencies = [
+ "armerald-analyze",
+ "armerald-arm",
+ "armerald-core",
+ "thiserror",
+]
 
 [[package]]
 name = "armerald-core"
@@ -83,6 +90,7 @@ version = "0.1.0"
 name = "armerald-rt"
 version = "0.1.0"
 dependencies = [
+ "armerald-arm",
  "armerald-hw",
  "tracing",
 ]
@@ -179,6 +187,13 @@ dependencies = [
 [[package]]
 name = "emerald-gen"
 version = "0.1.0"
+dependencies = [
+ "armerald-analyze",
+ "armerald-codegen",
+ "armerald-core",
+ "armerald-rt",
+ "thiserror",
+]
 
 [[package]]
 name = "heck"

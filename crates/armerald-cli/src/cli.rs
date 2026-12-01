@@ -85,6 +85,37 @@ pub enum Command {
         #[arg(long, value_parser = clap::value_parser!(usize))]
         max_blocks_per_root: Option<usize>,
     },
+
+    /// Recompile the analysed cartridge into a Rust module.
+    #[command(name = "emit")]
+    Emit {
+        /// Cartridge image (`.gba`) to recompile.
+        rom: PathBuf,
+
+        /// Directory that receives `generated.rs`.
+        #[arg(long, default_value = "gen")]
+        out: PathBuf,
+
+        /// Symbol overlay to apply. Defaults to `symbols.toml` when that file exists.
+        #[arg(long)]
+        symbols: Option<PathBuf>,
+
+        /// Do not apply a symbol overlay.
+        #[arg(long)]
+        no_symbols: bool,
+
+        /// Keep PC-relative literal-pool loads as memory accesses instead of constants.
+        #[arg(long)]
+        no_fold_pools: bool,
+
+        /// Read jump tables at runtime instead of expanding them to static arrays.
+        #[arg(long)]
+        no_jump_tables: bool,
+
+        /// Turn unresolved indirect destinations into a hard failure instead of a stop.
+        #[arg(long)]
+        deny_interpreter_fallback: bool,
+    },
 }
 
 /// Instruction set state as accepted on the command line.
@@ -229,5 +260,62 @@ mod tests {
         );
         assert!(no_symbols && no_pointer_tables && no_literal_pointers && no_jump_tables);
         assert_eq!(max_blocks_per_root, Some(7));
+    }
+
+    #[test]
+    fn emit_defaults_to_gen_and_folds_everything() {
+        let cli = Cli::try_parse_from(["armerald", "emit", "cart.gba"]).expect("parses");
+        let Command::Emit {
+            out,
+            symbols,
+            no_symbols,
+            no_fold_pools,
+            no_jump_tables,
+            deny_interpreter_fallback,
+            ..
+        } = cli.command
+        else {
+            panic!("expected the emit subcommand");
+        };
+        assert_eq!(out, PathBuf::from("gen"));
+        assert!(symbols.is_none());
+        assert!(!no_symbols && !no_fold_pools && !no_jump_tables);
+        assert!(!deny_interpreter_fallback);
+    }
+
+    #[test]
+    fn emit_accepts_every_knob() {
+        let cli = Cli::try_parse_from([
+            "armerald",
+            "emit",
+            "cart.gba",
+            "--out",
+            "build",
+            "--symbols",
+            "names.toml",
+            "--no-symbols",
+            "--no-fold-pools",
+            "--no-jump-tables",
+            "--deny-interpreter-fallback",
+        ])
+        .expect("parses");
+        let Command::Emit {
+            out,
+            symbols,
+            no_symbols,
+            no_fold_pools,
+            no_jump_tables,
+            deny_interpreter_fallback,
+            ..
+        } = cli.command
+        else {
+            panic!("expected the emit subcommand");
+        };
+        assert_eq!(out, PathBuf::from("build"));
+        assert_eq!(
+            symbols.map(|path| path.to_string_lossy().into_owned()),
+            Some("names.toml".to_owned())
+        );
+        assert!(no_symbols && no_fold_pools && no_jump_tables && deny_interpreter_fallback);
     }
 }
