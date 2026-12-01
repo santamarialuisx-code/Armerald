@@ -21,19 +21,20 @@ DMA, interrupts, Flash save, real-time clock).
 | M2 | Complete ARMv4 / Thumb-1 decoder | ✅ done |
 | M3 | Static analysis, function discovery, coverage report | ✅ done |
 | M4 | Rust code generation, runtime bootstrap, boot to first VBlank | ✅ done |
-| M5 | Hardware runtime (PPU, full timing, save, player loop) | ⏳ planned |
+| M5 | Hardware runtime: PPU, display/IRQ/DMA/timer timing, BIOS wait calls, frames | ✅ done |
 | M6 | Playable: title → intro → first battle, save/load | ⏳ planned |
 | M7 | Audio, input, save states, packaging | ⏳ planned |
 
-M0–M4 are done: every crate exists, `rom-info` and `disasm` work against the real
+M0–M5 are done: every crate exists, `rom-info` and `disasm` work against the real
 cartridge, the ARMv4T decoder is complete (undecodable encodings are reported as
 `undefined`, never guessed), `armerald analyze` discovers 8 083 functions (including the
 split Thumb `mov pc` tables) and writes `symbols.json` plus a coverage report that lists
-every destination it could not resolve, and `emerald-gen` recompiles the whole image into a
+every destination it could not resolve, `emerald-gen` recompiles the whole image into a
 44 MiB Rust module that boots from the cartridge entry point to the first
-VBlank-synchronised main-loop iteration (221 771 block entries, 1 335 882 instructions,
-35 BIOS calls, 8 interrupts, 0 faults, 0 unresolved destinations in the executed trace).
-The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+VBlank-synchronised main-loop iteration, and the M5 runtime renders the first real frame:
+the game's copyright screen at frame 16, deterministic hash `6b7af8a983381260`. The test
+suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the measured runs and the M6
+interpreter-coverage limit.
 
 ## Requirements
 
@@ -133,7 +134,10 @@ The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
    a measure of how much code is interpreted at run time.
    `emerald-gen` runs the same pipeline from its `build.rs`; `cargo test -p emerald-gen
    --test boot -- --nocapture` executes the result from the entry point until the first
-   completed VBlank iteration (see `docs/ROADMAP.md` M4 for the measured trace).
+   completed VBlank iteration (currently 903 035 block entries, 2 942 288 instructions,
+   46 BIOS calls, 24 interrupts, 210 080 interpreted instructions, 0 faults), and
+   `cargo test -p emerald-gen --test m5_frame -- --nocapture` renders the first real frame
+   and writes `gen/frames/first_real_frame.ppm`. See `docs/ROADMAP.md` M4/M5 for the traces.
 
 ### Commands
 
@@ -156,9 +160,8 @@ crates/
   armerald-analyze/        CFG, function discovery, coverage           (M3)
   armerald-codegen/        Rust emission                               (M4)
   armerald-hw/             memory map and register addresses
-  armerald-rt/             bus, CPU banks, flags, BIOS HLE, interpreter (M4)
-                           PPU, APU, timers, save, RTC                 (M5)
-  armerald-player/         window, audio, input, frame loop            (M5–M7)
+  armerald-rt/             bus, PPU, timers, DMA, IRQ, BIOS HLE, frames  (M4–M5)
+  armerald-player/         window, audio, input, frame loop              (M6–M7)
   emerald-gen/             the game crate; build.rs drives the recompiler (M4)
   armerald-cli/            the `armerald` binary
 docs/                      ROM dossier, architecture, hardware, roadmap, legal
