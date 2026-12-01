@@ -322,6 +322,24 @@ mod tests {
     }
 
     #[test]
+    fn frames_are_delivered_while_the_cpu_is_parked() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let mut cpu = Cpu::new(vec![0u8; 0x10000]);
+        let count = Arc::new(AtomicUsize::new(0));
+        let counter = Arc::clone(&count);
+        cpu.set_frame_observer(Box::new(move |_frame| {
+            counter.fetch_add(1, Ordering::Relaxed);
+            FrameControl::Continue
+        }));
+        // A BIOS wait advances the clock without executing instructions; the frame that
+        // completes during it must still reach the observer.
+        cpu.wait_cycles(280_896).expect("no observer stop");
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
     fn owned_frame_reports_its_colours_and_hash() {
         let frame = OwnedFrame {
             index: 1,

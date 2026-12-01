@@ -57,6 +57,9 @@ real frame. Measured acceptance runs are in `docs/ROADMAP.md`.
   around. The sound driver's 2 KiB IWRAM copy of `SoundMainRAM` was therefore a fill and the
   game crashed as soon as it called the copied routine. Both routines now follow the hardware
   and return the advanced source/destination registers.
+- **BIOS wait calls now deliver frames.** `Halt`/`Stop`/`IntrWait`/`VBlankIntrWait` advance
+  the display clock while the CPU is parked; completed frames now reach the frame observer
+  (and can stop the run) instead of being dropped until the next executed instruction.
 - **Interpreter returns inside handlers.** A `bx lr` back into interpreted code (the IWRAM IRQ
   dispatcher calling a handler and the handler returning) is now continued in the same
   interpreter context instead of unwinding to the dispatcher and restarting it, which used to

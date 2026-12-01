@@ -611,6 +611,16 @@ impl Cpu {
         Ok(())
     }
 
+    /// Advances parked time, delivering any frame the PPU completes while the CPU waits.
+    ///
+    /// Used by the BIOS wait calls (`Halt`, `IntrWait`, `VBlankIntrWait`): the CPU executes no
+    /// instructions, but the display keeps running, so the frame observer must still see the
+    /// completed frames and may stop the run with [`Stop::Frame`].
+    pub(crate) fn wait_cycles(&mut self, cycles: u64) -> Step {
+        self.bus.advance_cycles(cycles);
+        self.deliver_frame()
+    }
+
     /// Hands a completed frame to the observer, if any.
     fn deliver_frame(&mut self) -> Step {
         if let Some(index) = self.bus.take_frame() {

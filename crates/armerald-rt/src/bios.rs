@@ -45,7 +45,7 @@ pub fn call(cpu: &mut Cpu, comment: u32, address: u32) -> Step {
             // IME and the CPSR I bit only decide whether the handler runs, not whether the
             // CPU wakes.
             let enabled = cpu.bus.read16(IE);
-            wait_for_interrupt(cpu, enabled, false, address)
+            wait_for_interrupt(cpu, enabled, address)
         }
         0x04 => {
             // IntrWait: r0 = 0 returns immediately if one of the masked flags is already
@@ -56,18 +56,18 @@ pub fn call(cpu: &mut Cpu, comment: u32, address: u32) -> Step {
             cpu.write16(IME, 1);
             if flag != 0 {
                 cpu.bus.acknowledge_interrupts(mask);
-                wait_for_interrupt(cpu, mask, false, address)
+                wait_for_interrupt(cpu, mask, address)
             } else if cpu.bus.interrupt_flags() & mask != 0 {
                 Ok(())
             } else {
-                wait_for_interrupt(cpu, mask, false, address)
+                wait_for_interrupt(cpu, mask, address)
             }
         }
         0x05 => {
             // VBlankIntrWait loads r0 = 1, r1 = VBlank and falls into IntrWait.
             cpu.write16(IME, 1);
             cpu.bus.acknowledge_interrupts(1);
-            wait_for_interrupt(cpu, 1, false, address)
+            wait_for_interrupt(cpu, 1, address)
         }
         0x06 => {
             let (quotient, remainder, absolute) = divide(cpu.regs[0] as i32, cpu.regs[1] as i32);
@@ -169,10 +169,7 @@ fn soft_reset(cpu: &mut Cpu, address: u32) -> Stop {
 /// This is the shared implementation of `Halt`, `Stop`, `IntrWait` and `VBlankIntrWait`. The
 /// CPU executes no game instructions while parked, but the bus keeps advancing, so timers,
 /// DMA and the PPU behave exactly as they do while the game runs.
-fn wait_for_interrupt(cpu: &mut Cpu, mask: u16, clear_old: bool, address: u32) -> Step {
-    if clear_old {
-        cpu.bus.acknowledge_interrupts(mask);
-    }
+fn wait_for_interrupt(cpu: &mut Cpu, mask: u16, address: u32) -> Step {
     let mut waited = 0u64;
     loop {
         let flags = cpu.bus.interrupt_flags();
@@ -182,7 +179,7 @@ fn wait_for_interrupt(cpu: &mut Cpu, mask: u16, clear_old: bool, address: u32) -
         if waited >= MAX_WAIT_CYCLES {
             return Err(cpu.fault(address, "bios: interrupt wait timed out"));
         }
-        cpu.bus.advance_cycles(WAIT_SLICE_CYCLES);
+        cpu.wait_cycles(WAIT_SLICE_CYCLES)?;
         waited += WAIT_SLICE_CYCLES;
     }
     cpu.service_interrupts()?;
