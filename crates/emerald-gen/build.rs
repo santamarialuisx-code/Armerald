@@ -80,6 +80,9 @@ fn main() {
             "cargo:warning=no cartridge image found (set ARMERALD_ROM or place it in rom/); \
              emerald-gen is building the placeholder module"
         );
+        // Drop the previous cache key: otherwise a later build with the image present
+        // could match it and keep the placeholder instead of regenerating the module.
+        let _ = fs::remove_file(&cache_path);
         write_placeholder(&generated_path);
         return;
     };
