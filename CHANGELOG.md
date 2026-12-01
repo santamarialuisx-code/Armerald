@@ -114,6 +114,10 @@ generator plus runtime recompile and boot the cartridge. M4's measured acceptanc
 
 ### Fixed
 
+- **Review fixes.** IRQ entry now honours the `CPSR.I` mask (it previously fired with
+  interrupts disabled), unaligned 32-bit writes to the I/O window align down instead of
+  landing on an odd register, and `emerald-gen`'s build cache is dropped when a placeholder
+  module is written so a later build with the image regenerates instead of reusing it.
 - **BIOS decompression formats.** Huffman used the wrong tree/bitstream offset and counted
   four-bit output in nibbles instead of bytes; BitUnPack consumed source units most
   significant first; RL did not zero-pad to a four-byte boundary; the Diff filters did not

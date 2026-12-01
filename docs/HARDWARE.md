@@ -94,7 +94,9 @@ Sources: VBlank, HBlank, VCount, timer 0–3, serial, DMA 0–3, keypad, cartrid
 The BIOS IRQ stub saves `r0–r3`, `r12`, `lr`, reads `IE & IF`, and (after the `bios_irq`
 offset word) branches to the RAM handler. A recompiled game that installs a handler at
 `0x03007FFC` therefore needs the runtime to model the dispatcher faithfully — jumping to the
-right address with the right `SPSR`/mode is what makes `Halt`/`IntrWait` work.
+right address with the right `SPSR`/mode is what makes `Halt`/`IntrWait` work. An interrupt is
+taken only when `IME` is set, `IE & IF` is non-zero **and** the `CPSR.I` mask is clear; the
+masked case is a real state games enter around critical sections.
 
 ---
 
