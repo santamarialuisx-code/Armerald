@@ -64,6 +64,10 @@ usable from `build.rs` (which must not pull in a binary's graph) and keeps test 
 
 ## 2. Data flow
 
+```text
+ROM → loader → decoder → analyzer → codegen → emerald-gen → armerald-player
+```
+
 1. **Load.** `armerald_core::Rom::load` reads the file, rejects wrong sizes, a bad header
    complement check or a first word that is not an ARM branch, then exposes the image as
    bytes plus decoded header fields and a SHA-1.
@@ -121,7 +125,20 @@ report instead of generating code for them.
 
 ---
 
-## 4. Decoder conventions (phase 1 baseline)
+## 4. ARM7TDMI realities the design respects
+
+These are properties of the CPU in the cartridge, not of our code, and every layer above
+depends on them being modelled correctly:
+
+| Reality | Consequence for the design |
+| --- | --- |
+| **ARMv4T only**: ARM (32-bit) plus Thumb-1 (16-bit). No Thumb-2, no `clz`, no immediate `blx`, no SIMD; `blx` exists only in register form on ARMv5 and not at all here. | The decoder covers exactly ARMv4T. ARMv5+/reserved encodings become `Op::Undefined` so the analyzer can treat them as data instead of generating wrong code. |
+| **Pipeline semantics**: while code reads `r15`, it sees the current instruction address `+8` in ARM and `+4` in Thumb. | Branch and literal-pool targets are resolved at decode time, where the instruction's own address is known. Nothing downstream re-does that arithmetic, which removes an entire class of off-by-one bugs. |
+| **Conditional execution** on every ARM instruction (4-bit condition field); in Thumb only `b<cond>`. | `Instruction { condition, op }` keeps the condition out of every `Op` variant, so codegen cannot forget it. `Nv` is preserved instead of being folded into `Al`. |
+| **`ldm`/`stm`** with register lists and the four addressing modes; `ldrd`/`strd` do not exist. | `BlockTransfer` carries `mode`, `write_back`, `registers` and the `^` flag; `ldrd`/`strd` are rejected as undefined rather than decoded as `ldrsb`/`ldrsh`. |
+| **CPU modes**: recompilation does not need `usr`/`svc`/`irq`/`fiq` as real states, but it **does** need the register banks if the game uses `msr`/`mrs` and the IRQ vector. | The entry code already writes `cpsr` and switches modes before touching any game function (`docs/ROM.md` §3), so the runtime must model the banked stack pointers from the first instruction, not as a later refinement. |
+
+## 5. Decoder conventions (phase 1 baseline)
 
 These choices are load-bearing for M2/M3 snapshots, so they are written down here.
 
@@ -148,11 +165,11 @@ These choices are load-bearing for M2/M3 snapshots, so they are written down her
   rather than treated as data.
 * **Golden snapshots are plain text.** `crates/armerald-arm/tests/snapshots/*.txt` are
   compared by the test itself; the available snapshot crates depend on `tempfile`, which
-  brings back `windows-sys` and the `dlltool` requirement described in §5.
+  brings back `windows-sys` and the `dlltool` requirement described in §6.
 
 ---
 
-## 5. Dependencies and toolchain policy
+## 6. Dependencies and toolchain policy
 
 * Rust **stable**, `edition = "2024"`, MSRV **1.85** (declared in all manifests).
 * Every external dependency is pinned to an **exact** version (`=x.y.z`) in the workspace
@@ -190,7 +207,7 @@ crate actually uses them (Cargo warns about unused workspace dependencies):
 
 ---
 
-## 6. Repository layout rules
+## 7. Repository layout rules
 
 * `rom/` is where the cartridge image belongs. It is git-ignored except for `.gitkeep`, and
   the image is never copied, moved or committed by tooling.
