@@ -114,6 +114,10 @@ reproducible and cacheable.
   `ldr pc, [pc, #imm]` when the value is statically known. A literal's *value* is also
   inspected: a ROM address whose words form a run of code pointers is treated as a
   dispatcher, and a code pointer stored into RAM is treated as a callback installation.
+  Pointer-table runs are validated as a whole: odd words force Thumb, even words may be
+  either, and a run of case blocks that branch forward to a shared epilogue is accepted.
+  This is what makes the split Thumb `mov pc, r0` tables (and their halfword-aligned case
+  targets) land in the function list instead of being written off as data.
 * **Classification.** Every byte is `code`, `data`, `suspect`, `copied-code` or
   unclassified. Literal-pool words, table words, constant cartridge reads, the header and
   zero padding are data; a reachable encoding that is not ARMv4T is suspect. ARM data
@@ -146,7 +150,7 @@ reproducible and cacheable.
 * **Static data.** A PC-relative `ldr` whose pool word is known becomes a constant
   assignment; the pool bytes themselves are never emitted as code. The two resolved jump
   tables become a bounds-checked `match` with one arm per entry.
-* **Dispatch across blocks.** `DISPATCH_BLOCKS` maps all 22 068 block starts to their owner
+* **Dispatch across blocks.** `DISPATCH_BLOCKS` maps all 37 880 block starts to their owner
   function. `dispatch(cpu, target, thumb)` normalises bit 0 (interworking), looks the block
   up, sets `cpu.pc` and calls the owner. `RETURN_ADDRESSES` holds every `bl` return site, so
   an interpreted `bx lr`/`pop {pc}` can resume a generated caller instead of being treated

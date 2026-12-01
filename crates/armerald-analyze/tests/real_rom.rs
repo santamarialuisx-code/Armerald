@@ -10,8 +10,8 @@
 //! cargo test -p armerald-analyze --test real_rom -- --nocapture
 //! ```
 //!
-//! The thresholds are deliberately well below the measured values (4 526 functions,
-//! 336 302 bytes of code): they catch a graph that collapsed or stopped early, not normal
+//! The thresholds are deliberately well below the measured values (8 083 functions,
+//! 569 253 bytes of code): they catch a graph that collapsed or stopped early, not normal
 //! variation in the heuristics.
 
 use std::path::{Path, PathBuf};
@@ -72,6 +72,19 @@ fn the_real_cartridge_yields_a_deterministic_function_graph() {
             .iter()
             .any(|function| function.source == DiscoverySource::InterruptHandler),
         "the IRQ handler written to 0x03007FFC must be discovered"
+    );
+
+    // The startup path uses a split Thumb `mov pc, r0` table whose entries are even (and
+    // sometimes halfword-aligned) Thumb addresses. Both the aligned and halfword entries
+    // must become functions; otherwise the runtime would have to interpret them.
+    let dispatcher = analysis
+        .function_at(0x0800_150C)
+        .expect("the split jump-table target must be discovered");
+    assert_eq!(dispatcher.mode, Mode::Thumb);
+    assert_eq!(dispatcher.source, DiscoverySource::PointerTable);
+    assert!(
+        analysis.function_at(0x0800_1516).is_some(),
+        "the halfword-aligned entry of the split table must be discovered"
     );
 
     let functions = analysis.functions().len();

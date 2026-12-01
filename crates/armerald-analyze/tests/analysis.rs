@@ -283,6 +283,70 @@ fn resolves_an_arm_branch_jump_table() {
 }
 
 #[test]
+fn resolves_a_thumb_mov_pc_table_with_even_case_addresses() {
+    // The split idiom the boot path uses: a literal table base, `lsl`/`add`/`ldr` to pick
+    // the entry, then `mov pc, r0`. Thumb `mov pc` does not interwork, so the table stores
+    // even Thumb addresses, and the case blocks end in a forward branch to a shared tail.
+    let rom = Fixture::new(CODE_BASE)
+        .arm(
+            CODE_BASE,
+            &[
+                0xE28F_0001, // add r0, pc, #1 -> 0x08000209
+                0xE12F_FF10, // bx r0
+            ],
+        )
+        .thumb(
+            0x0800_0208,
+            &[
+                0x4904, // ldr r1, [pc, #0x10] -> literal at 0x0800021C
+                0x0080, // lsls r0, r0, #2
+                0x1840, // adds r0, r0, r1
+                0x6800, // ldr r0, [r0]
+                0x4687, // mov pc, r0
+                0x46C0, // padding
+            ],
+        )
+        .arm(0x0800_021C, &[0x0800_0224]) // literal: table base
+        .arm(0x0800_0224, &[0x0800_0230, 0x0800_0236, 0x0800_023C]) // even Thumb targets
+        .thumb(
+            0x0800_0230,
+            &[
+                0x18D0, 0x7800, 0xE008, // case 0: adds / ldrb / b 0x08000248
+                0x18D0, 0x7800, 0xE005, // case 1 at 0x08000236: halfword aligned
+                0x18D0, 0x7800, 0xE002, // case 2
+                0x46C0, 0x46C0, 0x46C0, // padding
+                0xBC30, 0xBC02, 0x4708, // shared tail: pop, pop, bx r1
+            ],
+        )
+        .rom();
+
+    let analysis = run(&rom);
+    for target in [0x0800_0230, 0x0800_0236, 0x0800_023C] {
+        let function = analysis
+            .function_at(target)
+            .unwrap_or_else(|| panic!("case at {target:#010X} was not discovered"));
+        assert_eq!(function.mode, Mode::Thumb);
+        assert_eq!(function.source, DiscoverySource::PointerTable);
+    }
+    assert_eq!(
+        analysis.classification_of(0x0800_0224),
+        Some(Classification::Data),
+        "the pointer table is data"
+    );
+    assert_eq!(
+        analysis.function_at(0x0800_0208).expect("dispatcher").mode,
+        Mode::Thumb
+    );
+    assert!(
+        analysis
+            .unresolved()
+            .iter()
+            .any(|unresolved| unresolved.address == 0x0800_0210),
+        "the computed `mov pc` site itself stays dynamic"
+    );
+}
+
+#[test]
 fn an_undefined_encoding_ends_the_block_and_is_reported() {
     let rom = Fixture::new(CODE_BASE)
         .arm(CODE_BASE, &[0xE1A0_0000, 0xFFFF_FFFF])

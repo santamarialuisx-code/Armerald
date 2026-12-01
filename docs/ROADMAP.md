@@ -119,21 +119,28 @@ Acceptance — measured on the real dump, `gen/` output is git-ignored:
 ```text
 cargo run -p armerald-cli -- analyze "rom/Pokemon - Edicion Esmeralda (Spain).gba"
 rom          POKEMON EMER (BPES, 16 MiB, sha1 fe1558a3dcb0360ab558969e09b690888b846dd9)
-functions    4 527 (18 ARM, 4 509 Thumb)
-instructions 156 633
-coverage     code 336 318 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 232 B
-unresolved   5 265 destinations
+functions    8 083 (20 ARM, 8 063 Thumb)
+instructions 264 638
+coverage     code 569 253 B (3.39 %) · data 91 161 B (0.54 %) · copied 0 B · suspect 2 B · unknown 16 116 800 B
+unresolved   8 293 destinations
 symbols      overlay 'symbols.toml' applied
 wrote        gen/symbols.json
              gen/coverage.md
 ```
 
-`symbols.json` is 2.6 MiB and `coverage.md` 503 KiB for this image. Both are deterministic:
+`symbols.json` is 4.4 MiB and `coverage.md` 785 KiB for this image. Both are deterministic:
 the same image and options produce byte-identical files. The code share is small because
 the cartridge is mostly compressed graphics, audio and map data; those bytes stay in the
-unclassified bucket instead of being claimed as code. The 5 265 unresolved destinations
-are the dispatcher/interpreter worklist for M4/M5. `armerald analyze --no-pointer-tables
---no-literal-pointers` runs the conservative variant (direct roots only) for comparison.
+unclassified bucket instead of being claimed as code. The unresolved list is the
+dispatcher/interpreter worklist: it contains dynamic callback sites (function pointers loaded
+from RAM) as well as genuinely unknown destinations, so it is not a count of interpreted
+instructions. `armerald analyze --no-pointer-tables --no-literal-pointers` runs the
+conservative variant (direct roots only) for comparison.
+
+The numbers above are from the current analyser. At M3 the same command reported 4 526
+functions, 156 629 instructions, 336 302 B of code and 5 264 unresolved destinations; the
+split-table work in M4 discovers roughly twice as many functions and code because it now
+expands the Thumb `mov pc` dispatchers the M3 heuristic rejected.
 
 ## M4 — Code generation · **done**
 
@@ -145,7 +152,7 @@ reach its first frame.
   instructions, bus traffic and interrupts, then executes the lowered instructions. A
   function ends with `return Ok(())` (a return) or a direct tail call.
 * **Blocks and dispatch.** Every basic block is a `match cpu.pc` arm inside its function's
-  `'dispatch: loop`. A single generated table (`DISPATCH_BLOCKS`, 22 068 entries) maps every
+  `'dispatch: loop`. A single generated table (`DISPATCH_BLOCKS`, 37 880 entries) maps every
   block address to its owner function, so a computed destination can resume at any block
   boundary, not only at a function entry. `RETURN_ADDRESSES` records every `bl` return site so
   a computed `bx lr`/`pop {pc}` from the interpreter can resume the generated caller.
@@ -154,7 +161,7 @@ reach its first frame.
   Known tail calls become `return f_target(cpu)`. Unresolved destinations go through
   `dispatch(cpu, target, thumb)`.
 * **Literal pools.** PC-relative loads whose pool word is static are folded to a literal
-  assignment (10 561 loads on this image); `--no-fold-pools` disables it.
+  assignment (18 675 loads on this image); `--no-fold-pools` disables it.
 * **Jump tables.** The two idioms the analyser resolves (`add pc` branch tables and
   `ldr pc` pointer tables) are emitted as bounds-checked Rust `match` on the table index,
   with one arm per valid entry.
@@ -178,9 +185,9 @@ reach its first frame.
 Acceptance — measured on the real dump (SHA-1 `fe1558a3…46dd9`):
 
 ```text
-cargo check -p emerald-gen                                  # ~2 min, 27 MB generated module
+cargo check -p emerald-gen                                  # generated module, ~44 MB source
 cargo test -p emerald-gen --test boot -- --nocapture
-recompiled module  4 527 functions · 22 068 blocks · 156 633 instructions · 10 561 folded loads
+recompiled module  8 083 functions · 37 880 blocks · 264 638 instructions · 18 675 folded loads
 stop               breakpoint at 0x080008AC (WaitForVBlank, second entry)
 run                221 771 block entries · 1 335 882 instructions
                   35 BIOS calls · 8 interrupts · 653 089 interpreted instructions (11 fallbacks)
@@ -199,9 +206,10 @@ interrupt dispatcher, both of which run during boot.
 
 Known limits carried into M5: IRQ timing is block-granular (no per-scanline PPU yet), the
 BIOS HLE is cross-checked against GBATEK/mGBA for the single-buffer formats this path uses but
-does not cover the read-by-callback variants, and the split jump-table idiom
-`ldr r0,=table; lsl; add; ldr r0,[r0]; mov pc,r0` is still interpreted rather than statically
-resolved.
+does not cover the read-by-callback variants, and a split `ldr r0,=table; …; mov pc,r0` site
+remains a dynamic dispatch by nature — its targets are now discovered and native, but the
+site itself cannot be resolved to one target without the runtime index. Code copied to RAM is
+still interpreted at its destination; recompiling those blobs is M5 work.
 
 
 ## M5 — Hardware runtime · **planned**

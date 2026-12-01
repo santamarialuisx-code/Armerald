@@ -15,9 +15,9 @@ generator plus runtime recompile and boot the cartridge. M4's measured acceptanc
 
 - **Code generator (`armerald-codegen`).** One Rust function per analysed function, with one
   `match cpu.pc` arm per basic block, native direct calls and tail calls, ARM/Thumb return
-  addresses (Thumb `bl` sets bit 0 of `lr`), literal-pool folding (10 561 loads on this
+  addresses (Thumb `bl` sets bit 0 of `lr`), literal-pool folding (18 675 loads on this
   image), the two resolved jump-table idioms as bounds-checked Rust `match`es, the
-  `DISPATCH_BLOCKS` table over all 22 068 blocks, `RETURN_ADDRESSES` for interpreted
+  `DISPATCH_BLOCKS` table over all 37 880 blocks, `RETURN_ADDRESSES` for interpreted
   epilogues, and `dispatch`/`entry`/`is_recompiled_address` entry points. Options:
   `--no-fold-pools`, `--no-jump-tables`, `--deny-interpreter-fallback`.
 - **Machine runtime (`armerald-rt`), the M4 bootstrap subset.** Memory bus with ROM/EWRAM/
@@ -40,12 +40,12 @@ generator plus runtime recompile and boot the cartridge. M4's measured acceptanc
   `ARMERALD_ROM` (or `rom/`), analyses it, applies `symbols.toml`, generates the module,
   writes it to `OUT_DIR` and caches by `CODEGEN_VERSION` + SHA-1 + options. Without a dump it
   emits a placeholder so the workspace still builds.
-- **Boot acceptance test.** `crates/emerald-gen/tests/boot.rs` compiles the 27 MB generated
+- **Boot acceptance test.** `crates/emerald-gen/tests/boot.rs` compiles the 44 MB generated
   module and executes it from the entry point to the first completed VBlank-synchronised
   main-loop iteration: 221 771 block entries, 1 335 882 instructions, 35 BIOS calls, 8
-  interrupts, 653 089 interpreted instructions, 0 faults, 0 unresolved destinations, all 333
-  executed blocks present in `DISPATCH_BLOCKS`. The image has no boot-path BIOS `Halt`, so
-  the criterion is documented as the VBlank handshake instead.
+  interrupts, 653 089 interpreted instructions, 0 faults, 0 unresolved destinations in the
+  trace, all 333 executed blocks present in `DISPATCH_BLOCKS`. The image has no boot-path BIOS
+  `Halt`, so the criterion is documented as the VBlank handshake instead.
 - **Emission tests.** `crates/armerald-codegen/tests/emission.rs` checks the lowering rules
   over synthetic images (discovery, call linkage, Thumb `lr`, literal folding, conditional
   returns, determinism, hash mismatch, faulting entries).
@@ -68,10 +68,11 @@ generator plus runtime recompile and boot the cartridge. M4's measured acceptanc
   with per-bank distribution and the full unresolved list). Deterministic: the same image
   and options produce byte-identical files. `--no-pointer-tables`, `--no-literal-pointers`
   and `--no-jump-tables` select conservative variants; `--out` and `--symbols` set paths.
-- **Analyser test suite.** Fourteen end-to-end tests over hand-built 32 KiB cartridges:
-  entry discovery, conditional branches, literal pools, interworking through `bx`, jump
-  tables, undefined encodings, IRQ handler detection, `CpuSet`/`CpuFastSet` copies, overlay
-  application and collisions, determinism and report schema, and the block bound.
+- **Analyser test suite.** Fifteen end-to-end tests over hand-built 32 KiB cartridges:
+  entry discovery, conditional branches, literal pools, interworking through `bx`, ARM and
+  split Thumb jump tables (including halfword-aligned case targets), undefined encodings, IRQ
+  handler detection, `CpuSet`/`CpuFastSet` copies, overlay application and collisions,
+  determinism and report schema, and the block bound.
 - **Analyser acceptance test on the real cartridge.** `tests/real_rom.rs` runs the full
   analysis twice when a dump is available, checks the SHA-1, the entry function, an IRQ
   handler, minimum function/code counts, byte accounting and byte-identical `symbols.json`;
@@ -97,6 +98,13 @@ generator plus runtime recompile and boot the cartridge. M4's measured acceptanc
 
 ### Changed
 
+- **Split Thumb `mov pc` jump tables are now expanded.** Pointer-table validation follows a
+  forward `b` from a case block to its shared epilogue, infers ARM/Thumb for the whole run
+  instead of from one word, and accepts even (including halfword-aligned) Thumb targets from
+  a validated table. This discovers 3 556 more functions and 108 005 more instructions on the
+  Spanish image, and puts every split-table target in `DISPATCH_BLOCKS`. `scan_data_window`
+  also no longer treats an odd Thumb pointer as a data window (it used to mark bytes inside
+  an instruction as data).
 - The analyser now models conditional returns (`bx<cond> lr`, `pop<cond> {pc}`) as
   `Terminator::ConditionalReturn` instead of an unconditional return, which adds the
   fall-through edge that the boot path needs.
