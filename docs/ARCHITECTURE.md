@@ -1,0 +1,195 @@
+# Architecture
+
+Armerald recompiles the ARM7TDMI code of *Pokémon Edición Esmeralda* (Spain) into native
+Rust ahead of time. There is no CPU interpreter in the hot path: the cartridge's functions
+become Rust functions, LLVM optimises them like any other Rust code, and a runtime crate
+models the peripherals (screen, sound, timers, save, clock) that the game talks to.
+
+This document describes the shape of the workspace: what each crate is responsible for,
+how data flows from a `.gba` file to a native executable, the three problems the design is
+built around, and the conventions the decoder follows so that later milestones can extend
+it without breaking anything.
+
+---
+
+## 1. Crates and responsibilities
+
+```text
+                     ┌───────────────────┐
+                     │   armerald-cli    │  `armerald` binary
+                     └─────────┬─────────┘
+             ┌───────────────┼──────────────────┐
+             ▼               ▼                  ▼
+   ┌─────────────────┐ ┌─────────────┐ ┌──────────────────┐
+   │ armerald-core   │ │armerald-arm │ │ armerald-analyze │
+   │ ROM, header     │ │decoder+text │ │ CFG, functions   │
+   └─────────────────┘ └─────────────┘ └────────┬─────────┘
+                                                ▼
+                                       ┌──────────────────┐
+                                       │ armerald-codegen │
+                                       │ Rust emission    │
+                                       └────────┬─────────┘
+                                                ▼
+                                       ┌──────────────────┐
+                                       │   emerald-gen    │ build.rs → OUT_DIR
+                                       └────────┬─────────┘
+                                                ▼
+                                       ┌──────────────────┐
+                                       │ armerald-player  │ window, audio, input
+                                       └────────┬─────────┘
+                                                ▼
+                                       ┌──────────────────┐      ┌───────────────┐
+                                       │   armerald-rt    │─────►│ armerald-hw   │
+                                       │ bus, PPU, IRQ…   │      │ map, registers│
+                                       └──────────────────┘      └───────────────┘
+```
+
+| Crate | Responsibility | Milestone |
+| --- | --- | --- |
+| `armerald-core` | Loads the image, validates size/header/checksum, exposes SHA-1, header fields, cartridge↔offset mapping and the save-media detection by library signature. Knows nothing about hardware. | M1 (done) |
+| `armerald-arm` | ARMv4T decoder (ARM + Thumb-1) producing a typed instruction tree, plus assembly text rendering. Knows nothing about memory. | M1 skeleton, M2 complete |
+| `armerald-analyze` | Recursive-descent control-flow analysis, function discovery, jump tables, ARM/Thumb interworking, data-vs-code classification, coverage report. | M3 |
+| `armerald-codegen` | Emits Rust functions from the analyzed graph: basic blocks, direct calls, dispatch tables, literal-pool folding. | M4 |
+| `armerald-hw` | Dictionary of hardware facts: memory map and register addresses. No state, no `unsafe`. | M5 |
+| `armerald-rt` | The machine itself: bus with wait states, PPU, APU, DMA, timers, IRQ controller, BIOS HLE, Flash 1 MiB save, SII real-time clock. | M5 |
+| `armerald-player` | Native frontend: `winit` window, framebuffer presentation, `cpal` audio, gamepad/keyboard input, frame loop, save states. | M5–M7 |
+| `emerald-gen` | The game crate. Its `build.rs` drives the recompiler and writes the generated module into `OUT_DIR`; the crate `include!`s it. | M4 |
+| `armerald-cli` | The `armerald` binary: `rom-info`, `disasm`, and later `analyze`, `emit`, `build`, `run`. | M1 (partially) |
+
+The dependency arrows only point "downwards": no library crate ever depends on the CLI, and
+`armerald-core`/`armerald-arm` depend on nothing but their own inputs. That keeps them
+usable from `build.rs` (which must not pull in a binary's graph) and keeps test times short.
+
+---
+
+## 2. Data flow
+
+1. **Load.** `armerald_core::Rom::load` reads the file, rejects wrong sizes, a bad header
+   complement check or a first word that is not an ARM branch, then exposes the image as
+   bytes plus decoded header fields and a SHA-1.
+2. **Decode.** `armerald_arm::decode_arm`/`decode_thumb` turn four or two bytes at a given
+   address into an `Instruction`. Branch targets are resolved to absolute addresses here,
+   because the PC pipeline offset (`+8` / `+4`) is a property of the encoding, not of the
+   analyzer.
+3. **Analyze.** The analyzer walks from known roots (entry point, interrupt vector, vector
+   tables, literal pools) and builds basic blocks and a function list, recording every
+   destination it could not resolve statically.
+4. **Emit.** The code generator turns each function into Rust: one `fn` per detected
+   function, `match`/`loop` per basic block, direct calls where the target is known, table
+   dispatch elsewhere.
+5. **Compile.** `emerald-gen`'s build script recompiles into `OUT_DIR/generated.rs` (cache
+   keyed by ROM SHA-1) and the crate compiles it as ordinary Rust.
+6. **Run.** `armerald-player` drives `armerald-rt`, which owns the frame loop, the PPU and
+   every peripheral the game touches.
+
+Everything in steps 2–4 is a pure function of the ROM bytes, so the pipeline is
+reproducible and cacheable.
+
+---
+
+## 3. The three problems the design is built around
+
+### 3.1 Indirect jumps
+
+Function tables and data-held pointers make the static call graph incomplete. Three layers,
+in order of preference:
+
+1. **Resolve statically.** Literal pools that contain pointers into the cartridge, jump
+   tables addressed by `add pc, pc, rn, lsl #2`, and `bx` whose register is provably a
+   constant are resolved during analysis (M3).
+2. **Dispatch at runtime.** A generated dispatcher checks that an indirect destination
+   belongs to a recompiled function and jumps there, so an unresolved pointer stays native.
+3. **Interpret the remainder.** Only destinations that are neither resolved nor in the
+   recompiled set fall back to a small interpreter, with a counter and a log entry per
+   address so the holes can be closed one by one. The fallback is a safety net, never the
+   engine.
+
+### 3.2 Code copied into RAM
+
+Routines copied to IWRAM/EWRAM do not exist as recompilable code at their final address.
+The analyzer must detect copies into executable regions (`CpuSet`/`CpuFastSet`, DMA, or
+manual loops), recover the source blob, and recompile it at the destination address — or,
+where the copy is dynamic, mark it as interpreted. This is reported explicitly rather than
+silently guessed.
+
+### 3.3 Data mistaken for code
+
+Recursive descent happily disassembles literal pools. Mitigations: only follow reachable
+destinations, validate instruction sequences, prefer classifying a range as data when the
+decoding is ambiguous, and emit an explicit list of "suspect" regions in the coverage
+report instead of generating code for them.
+
+---
+
+## 4. Decoder conventions (phase 1 baseline)
+
+These choices are load-bearing for M2/M3 snapshots, so they are written down here.
+
+* **`Instruction` = condition + operation.** `Instruction { condition, op }` keeps the ARM
+  condition out of every `Op` variant. Condition `0b1111` decodes to `Condition::Nv` and is
+  *not* folded into `Al`: it is architecturally undefined on ARMv4T and must stay visible.
+* **Branch targets are absolute.** `Op::Branch { target }` is computed from the instruction
+  address at decode time. The analyzer never re-does pipeline arithmetic.
+* **Thumb shifts are canonicalised.** Thumb `lsls r0, r1, #2` decodes to
+  «move with a shifted operand» and renders as `movs r0, r1, lsl #2`. Semantically
+  identical, unambiguous, and it keeps one representation for both instruction sets.
+* **`push`/`pop` are rendered as such.** `stmdb sp!, {...}` and `ldmia sp!, {...}` print as
+  `push`/`pop`; other block transfers keep their formal mnemonic (`stmia`, `ldmib`, …).
+* **Register lists are expanded.** `{r4, r5, lr}` rather than `{r4-r5, lr}`.
+* **Immediates**: `#0`…`#9` in decimal, `#0x10` and above in hexadecimal. Shift amounts are
+  always decimal (`lsl #16`).
+* **Nothing is guessed.** Encodings outside the implemented set become
+  `Op::Unsupported { raw }` with the raw bits preserved; the disassembler prints
+  `(unsupported 0x…)`. A wrong instruction is worse than a visible gap. M2 fills the gaps
+  and the test suite must keep the "never decode to something wrong" property.
+
+---
+
+## 5. Dependencies and toolchain policy
+
+* Rust **stable**, `edition = "2024"`, MSRV **1.85** (declared in all manifests).
+* Every external dependency is pinned to an **exact** version (`=x.y.z`) in the workspace
+  manifest; crates inherit them with `workspace = true`.
+* `cargo fmt --all` and `cargo clippy --all-targets -- -D warnings` gate every commit; CI
+  runs them on Linux and Windows.
+* Errors: `thiserror` in libraries, `anyhow` only in the CLI. `unwrap()`/`expect()` are
+  confined to tests and build scripts.
+* `#![forbid(unsafe_code)]` in every crate except `armerald-rt` (and `armerald-hw` if it
+  ever needs it); there, every block carries a `// SAFETY:` justification.
+
+### Why colour output is disabled
+
+`clap`'s `color`/`wrap_help` features and `tracing-subscriber`'s `ansi` feature pull in
+`anstream`/`anstyle-wincon`/`nu-ansi-term`, which depend on `windows-sys`. On a windows-gnu
+toolchain that dependency makes the build require `dlltool`, a native import-library
+generator that a plain rustup install does not provide. Dropping those features keeps the
+project buildable with nothing but rustup on every three platforms, and `rom-info --json`
+already provides machine-readable output.
+
+### Dependencies reserved for later milestones
+
+Pinned now so the versions are decided once; they are *not* declared in the manifest until a
+crate actually uses them (Cargo warns about unused workspace dependencies):
+
+| Crate | Version | Needed by |
+| --- | --- | --- |
+| `toml` | `=1.2.3` | M3, reading `symbols.toml` |
+| `insta` | `=1.49.0` | M2, disassembler snapshots |
+| `bitflags` | `=2.13.2` | M5, typed I/O registers |
+| `bytemuck` | `=1.25.2` | M5, framebuffer transfer |
+| `winit` | `=0.30.13` | M5, window and input |
+| `pixels` | `=0.17.2` | M5, framebuffer presentation |
+| `cpal` | `=0.18.2` | M7, audio output |
+| `gilrs` | `=0.11.2` | M7, gamepad input |
+
+---
+
+## 6. Repository layout rules
+
+* `rom/` is where the cartridge image belongs. It is git-ignored except for `.gitkeep`, and
+  the image is never copied, moved or committed by tooling.
+* `gen/` holds intermediate recompiler output and is git-ignored.
+* `symbols.toml` (versioned) is the editable overlay that gives generated names
+  (`sub_08000204`) human names. See the file for the format.
+* `docs/` is the source of truth: `ROM.md` for the dump, `HARDWARE.md` for the machine,
+  `ROADMAP.md` for milestones, `LEGAL.md` for scope.

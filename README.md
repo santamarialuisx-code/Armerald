@@ -1,0 +1,151 @@
+# Armerald
+
+**A**RM + Em**erald** — a static recompiler (AOT) for *Pokémon Edición Esmeralda* (Game Boy
+Advance, Spanish revision) that turns the cartridge's ARM7TDMI code into native Rust.
+
+No CPU interpreter in the hot path: the game's functions become Rust functions, LLVM
+optimises them, and a runtime models the hardware the game talks to (screen, sound, timers,
+DMA, interrupts, Flash save, real-time clock).
+
+```text
+.gba image ──► loader ──► decoder ──► analyzer ──► codegen ──► emerald-gen ──► armerald-player
+  (yours)      core       arm         analyze       codegen       build.rs          rt + hw
+```
+
+## Status
+
+| Milestone | Scope | State |
+| --- | --- | --- |
+| M0 | Workspace, toolchain, CI | ✅ done |
+| M1 | Loader, `rom-info`, ARM/Thumb disassembler | ✅ done |
+| M2 | Complete ARMv4 / Thumb-1 decoder | ⏳ planned |
+| M3 | Static analysis, function discovery | ⏳ planned |
+| M4 | Rust code generation | ⏳ planned |
+| M5 | Hardware runtime (PPU, IRQ, DMA, BIOS HLE) | ⏳ planned |
+| M6 | Playable: title → intro → first battle, save/load | ⏳ planned |
+| M7 | Audio, input, save states, packaging | ⏳ planned |
+
+Phase 1 ships the skeleton: every crate exists, `rom-info` and `disasm` work against the real
+cartridge, and the test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
+
+## Requirements
+
+* **Rust stable ≥ 1.85**, edition 2024 (`rust-toolchain.toml` pins `stable`).
+* Any host toolchain: the workspace has no native build dependencies — on Windows both the
+  MSVC and the GNU (MinGW) rustup toolchains work.
+* **Your own cartridge dump.** You must dump your own copy of the game; see
+  [`docs/LEGAL.md`](docs/LEGAL.md).
+
+## Getting started
+
+1. Put your dump where the documentation expects it (the path is arbitrary; the CLI takes
+   any path, and `rom/` is git-ignored):
+
+   ```text
+   rom/Pokemon - Edicion Esmeralda (Spain).gba
+   ```
+
+2. Build and inspect it:
+
+   ```powershell
+   cargo build --workspace
+   cargo run -p armerald-cli -- rom-info "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+   ```
+
+   ```text
+   File             rom/Pokemon - Edicion Esmeralda (Spain).gba
+   Size             16777216 bytes (16 MiB)
+   SHA-1            fe1558a3dcb0360ab558969e09b690888b846dd9
+   Title            "POKEMON EMER"
+   Game code        "BPES"
+   Maker code       "01"
+   Version          0x00
+   Header checksum  0x64 (valid)
+   Entry point      0x08000204
+   Nintendo logo    present (sha1 17daa0fec02fc33c0f6abb549a8b80b6613b48ee)
+   Save media       Flash 1 Mbit (128 KiB) — FLASH1M_V103 at 0x089A5674
+   Real-time clock  SIIRTC_V001 at 0x089A579C
+   ```
+
+3. Disassemble the entry point:
+
+   ```powershell
+   cargo run -p armerald-cli -- disasm "rom/Pokemon - Edicion Esmeralda (Spain).gba" --mode arm --addr 0x08000204 --count 8
+   ```
+
+   ```text
+   08000204  e3a00012  mov r0, #0x12
+   08000208  e129f000  msr cpsr_fc, r0
+   0800020C  e59fd028  ldr sp, [pc, #0x28]
+   08000210  e3a0001f  mov r0, #0x1f
+   08000214  e129f000  msr cpsr_fc, r0
+   08000218  e59fd018  ldr sp, [pc, #0x18]
+   0800021C  e59f101c  ldr r1, [pc, #0x1c]
+   08000220  e28f0020  add r0, pc, #0x20
+   ```
+
+### Commands
+
+| Command | Description |
+| --- | --- |
+| `armerald rom-info <rom> [--json]` | Header, SHA-1, entry point, logo check, save media and RTC driver. Exits non-zero when the image is invalid. |
+| `armerald disasm <rom> --mode arm\|thumb --addr <addr> --count <n>` | Disassembles `n` instructions from an absolute address. Thumb addresses with bit 0 set are normalised (interworking). |
+| `-v` / `-vv` | Info / debug logging (`RUST_LOG` also works). |
+
+## Repository layout
+
+```text
+Cargo.toml                 workspace root, pinned dependencies
+rust-toolchain.toml        stable + rustfmt + clippy
+crates/
+  armerald-core/           cartridge loading, header, SHA-1, save-media detection
+  armerald-arm/            ARMv4T decoder + assembly text
+  armerald-analyze/        CFG, function discovery, coverage           (M3)
+  armerald-codegen/        Rust emission                               (M4)
+  armerald-hw/             memory map and register addresses
+  armerald-rt/             bus, PPU, APU, DMA, timers, IRQ, save, RTC   (M5)
+  armerald-player/         window, audio, input, frame loop            (M5–M7)
+  emerald-gen/             the game crate; build.rs drives the recompiler
+  armerald-cli/            the `armerald` binary
+docs/                      ROM dossier, architecture, hardware, roadmap, legal
+symbols.toml               editable symbol overlay (generated names → human names)
+rom/                       place your own dump here (git-ignored)
+gen/                       intermediate recompiler output (git-ignored)
+```
+
+## Development
+
+```powershell
+cargo fmt --all
+cargo clippy --all-targets --workspace -- -D warnings
+cargo test --workspace
+```
+
+CI runs the same three checks on Linux and Windows. Tests never need the cartridge: the
+loader is exercised with a synthetic 16 MiB fixture generated in the test itself.
+
+## Documentation
+
+* [`docs/ROM.md`](docs/ROM.md) — the dump dossier: size, SHA-1, header, save media, RTC.
+* [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — crates, data flow, the three hard
+  problems, decoder conventions.
+* [`docs/HARDWARE.md`](docs/HARDWARE.md) — memory map, PPU/APU/DMA/IRQ, Flash and SII clock.
+* [`docs/ROADMAP.md`](docs/ROADMAP.md) — milestones, acceptance criteria, validation.
+* [`docs/LEGAL.md`](docs/LEGAL.md) — scope, trademarks, credits.
+
+## Legal
+
+Armerald ships **no ROM and no game assets**, and never will. Bring your own dump. *Pokémon*
+and *Game Boy Advance* are trademarks of their respective owners; this project is not
+affiliated with Nintendo, Creatures Inc., GAME FREAK inc. or The Pokémon Company. See
+[`docs/LEGAL.md`](docs/LEGAL.md).
+
+## Credits
+
+`pret/pokeemerald` for behavioural documentation of the USA revision (our cartridge is
+`BPES`; no address or symbol is taken from it), GBATEK for hardware behaviour, the ARM7TDMI
+reference manual for encodings, and mGBA as the differential-testing reference.
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) OR [Apache-2.0](LICENSE-APACHE), at your option.

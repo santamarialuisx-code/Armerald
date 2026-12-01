@@ -1,0 +1,37 @@
+# Armerald symbol overlay
+# =======================
+#
+# The recompiler gives every discovered function a generated name derived from its
+# address (`sub_08000204`). Those names are stable but meaningless, so this file is the
+# editable overlay that maps addresses to human names. It is versioned: the names are part
+# of the project's knowledge, unlike the generated code in `gen/`.
+#
+# Format (parsed from milestone M3 onwards; unknown keys are reported, not ignored):
+#
+#   [functions]          address -> function name
+#   [data]               address -> data label name
+#   [comments]           address -> free-form note shown in listings
+#
+# Rules:
+#   * Addresses are absolute GBA addresses, written as quoted `"0x..."` hex strings.
+#   * Names must be valid Rust identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+#   * An address that is not a discovered function is a warning, never a hard error.
+#   * Nothing here may encode addresses from another revision of the game; every entry
+#     must be discovered in *this* image (see docs/ROM.md).
+
+[meta]
+version = 1
+description = "Human-readable names for functions and data discovered in this cartridge."
+game_code = "BPES"
+rom_sha1 = "fe1558a3dcb0360ab558969e09b690888b846dd9"
+
+[functions]
+# The reset vector: sets up the IRQ and system stacks, then jumps into the C runtime
+# (confirmed by disassembly, see docs/ROM.md section 3).
+"0x08000204" = "start"
+
+[data]
+# The entry point's literal pool follows immediately after the prologue.
+
+[comments]
+"0x08000204" = "Reset vector. Tail of the header branch at 0x08000000."
