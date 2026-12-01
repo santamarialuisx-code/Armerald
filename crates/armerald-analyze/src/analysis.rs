@@ -278,7 +278,7 @@ pub enum Terminator {
     },
     /// The walk ran past the end of the cartridge image.
     OutsideImage,
-    /// The block hit [`MAX_INSTRUCTIONS_PER_BLOCK`].
+    /// The block hit the 4 096-instruction cap.
     Limit,
 }
 
