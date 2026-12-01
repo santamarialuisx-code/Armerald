@@ -30,6 +30,14 @@ rom_sha1 = "fe1558a3dcb0360ab558969e09b690888b846dd9"
 # The reset vector: sets up the IRQ and system stacks, then jumps into the C runtime
 # (confirmed by disassembly, see docs/ROM.md section 3).
 "0x08000204" = "start"
+# The BIOS-style interrupt dispatcher the reset code installs at 0x03007FFC: it reads
+# IE/IF, acknowledges the winning request and calls the callback at 0x03002710 + offset.
+# The boot code later copies this same body to 0x03002750 in IWRAM and points the vector
+# there. Name and layout verified by disassembly of this image.
+"0x08000248" = "IntrMain"
+# The routine `start` calls once per main-loop iteration before it polls a VBlank flag.
+# Reconfirmed through the call at 0x080004BA and the flag it reads at 0x030022C0+0x1C.
+"0x080008AC" = "WaitForVBlank"
 
 [data]
 # The entry point's literal pool follows immediately after the prologue.
