@@ -115,19 +115,12 @@ pub fn call(cpu: &mut Cpu, comment: u32, address: u32) -> Step {
         // The MP2K sound driver is game code; the BIOS sound helpers are stubs that report
         // success, which is what the game checks.
         0x1A..=0x2A => Ok(()),
-        other => Err(cpu.fault(address, unhandled_bios(other))),
+        _ => Err(cpu.fault(address, "bios: unhandled SWI")),
     }
 }
 
 const fn halt(swi: u32, address: u32) -> Stop {
     Stop::Halt { swi, address }
-}
-
-const fn unhandled_bios(number: u32) -> &'static str {
-    match number {
-        0x13 => "bios: HuffUnComp is not implemented",
-        _ => "bios: unhandled SWI",
-    }
 }
 
 /// Signed division as the BIOS performs it, including the absolute-quotient register.
@@ -366,87 +359,105 @@ fn rl_uncompress(cpu: &mut Cpu) -> Result<(), &'static str> {
     for (offset, byte) in output.iter().enumerate() {
         cpu.write8(destination.wrapping_add(offset as u32), *byte);
     }
+    // The BIOS pads an RL block with zeroes up to a four-byte boundary.
+    let padding = (4 - (size & 3)) & 3;
+    for index in 0..padding {
+        cpu.write8(
+            destination
+                .wrapping_add(size as u32)
+                .wrapping_add(index as u32),
+            0,
+        );
+    }
     Ok(())
 }
 
 /// `HuffUnComp`: expands the BIOS's bit-tree Huffman format.
+///
+/// Layout (mGBA/GBATEK): 32-bit header (`size << 8 | 0x2_ | unit_bits`), one byte holding
+/// `(tree table bytes - 1) / 2`, the tree table itself, then the bitstream. Each tree node
+/// has a 6-bit forward offset, a left-terminal flag in bit 7 and a right-terminal flag in
+/// bit 6; children are `(node & !1) + offset * 2 + 2` and `+1`. Terminal data lives in the
+/// child byte. Bits are consumed MSB first. Units are packed little-endian into 32-bit
+/// words, so four-bit data fills the low nibble first.
 fn huffman_uncompress(cpu: &mut Cpu) -> Result<(), &'static str> {
-    let source = cpu.regs[0];
+    let source = cpu.regs[0] & !3;
     let destination = cpu.regs[1];
     let header = cpu.read32(source);
-    let data_bits = header & 0xF;
-    if (header & 0xF0) != 0x20 || (data_bits != 4 && data_bits != 8) {
-        return Err("bios: Huffman data has the wrong type byte");
+    let unit_bits = header & 0xF;
+    if (header & 0xF0) != 0x20 || (unit_bits != 4 && unit_bits != 8) {
+        return Err("bios: Huffman data has the wrong type or unit size");
     }
     let size = (header >> 8) as usize;
     if size > 32 * 1024 * 1024 {
         return Err("bios: Huffman header declares an implausible size");
     }
+
     let tree_size = u32::from(cpu.read8(source.wrapping_add(4)));
-    let table_bytes = (tree_size + 1) * 2;
+    let tree_bytes = (tree_size << 1).wrapping_add(1);
     let tree_base = source.wrapping_add(5);
-    let mut bitstream = source.wrapping_add(5 + table_bytes);
-    let mut word = cpu.read32(bitstream);
-    let mut bits_left = 32u32;
+    let tree_end = tree_base.wrapping_add(tree_bytes);
+    let mut bitstream = tree_end;
+
+    let mut node_address = tree_base;
+    let mut node = cpu.read8(node_address);
+    let mut word = 0u32;
+    let mut bits_left = 0u32;
+    let mut block = 0u32;
+    let mut filled = 0u32;
     let mut output: Vec<u8> = Vec::with_capacity(size);
+    let unit_mask = (1u32 << unit_bits) - 1;
 
     while output.len() < size {
-        let mut node = tree_base;
-        loop {
-            if bits_left == 0 {
-                bitstream = bitstream.wrapping_add(4);
-                word = cpu.read32(bitstream);
-                bits_left = 32;
-            }
-            let left = word & 0x8000_0000 == 0;
-            word <<= 1;
-            bits_left -= 1;
-            let control = cpu.read8(node);
-            let offset = u32::from(control & 0x3F);
-            let child0 = (node & !1).wrapping_add(offset * 2 + 2);
-            let child = if left { child0 } else { child0.wrapping_add(1) };
-            let end = if left {
-                control & 0x80 != 0
-            } else {
-                control & 0x40 != 0
-            };
-            if end {
-                let data = cpu.read8(child);
-                if data_bits == 8 {
-                    output.push(data);
-                } else {
-                    // Four-bit data is packed two units per byte, low nibble first.
-                    if output.len() % 2 == 0 {
-                        output.push(data & 0xF);
-                    } else {
-                        let last = output.len() - 1;
-                        output[last] |= (data & 0xF) << 4;
-                    }
-                }
-                break;
-            }
-            node = child;
+        if bits_left == 0 {
+            word = cpu.read32(bitstream);
+            bitstream = bitstream.wrapping_add(4);
+            bits_left = 32;
         }
+        let right = word & 0x8000_0000 != 0;
+        word <<= 1;
+        bits_left -= 1;
+
+        let next = (node_address & !1)
+            .wrapping_add(u32::from(node & 0x3F) * 2)
+            .wrapping_add(2);
+        let (terminal, child) = if right {
+            (node & 0x40 != 0, next.wrapping_add(1))
+        } else {
+            (node & 0x80 != 0, next)
+        };
+        if child < tree_base || child >= tree_end {
+            return Err("bios: Huffman tree points outside its table");
+        }
+        if !terminal {
+            node_address = child;
+            node = cpu.read8(node_address);
+            continue;
+        }
+
+        let unit = u32::from(cpu.read8(child)) & unit_mask;
+        block |= unit << filled;
+        filled += unit_bits;
+        if filled == 32 {
+            for byte in 0..4 {
+                output.push((block >> (byte * 8)) as u8);
+            }
+            block = 0;
+            filled = 0;
+        }
+        node_address = tree_base;
+        node = cpu.read8(node_address);
     }
 
-    if data_bits == 8 {
-        for (offset, byte) in output.iter().enumerate() {
-            cpu.write8(destination.wrapping_add(offset as u32), *byte);
-        }
-    } else {
-        // Nibbles are already packed into bytes above; the output length was counted in
-        // nibbles, so write the packed bytes.
-        let bytes = output.len().div_ceil(2);
-        for (offset, byte) in output.iter().take(bytes).enumerate() {
-            cpu.write8(destination.wrapping_add(offset as u32), *byte);
-        }
+    for (index, byte) in output.iter().take(size).enumerate() {
+        cpu.write8(destination.wrapping_add(index as u32), *byte);
     }
     Ok(())
 }
 
 /// `Diff8bitUnFilterWram`/`Diff8bitUnFilterVram`.
 fn diff8_unfilter(cpu: &mut Cpu) -> Result<(), &'static str> {
-    let source = cpu.regs[0];
+    let source = cpu.regs[0] & !3;
     let destination = cpu.regs[1];
     let header = cpu.read32(source);
     if (header & 0xF0) != 0x80 || (header & 0x0F) != 1 {
@@ -464,7 +475,7 @@ fn diff8_unfilter(cpu: &mut Cpu) -> Result<(), &'static str> {
 
 /// `Diff16bitUnFilter`.
 fn diff16_unfilter(cpu: &mut Cpu) -> Result<(), &'static str> {
-    let source = cpu.regs[0];
+    let source = cpu.regs[0] & !3;
     let destination = cpu.regs[1];
     let header = cpu.read32(source);
     if (header & 0xF0) != 0x80 || (header & 0x0F) != 2 {
@@ -505,10 +516,12 @@ fn bit_unpack(cpu: &mut Cpu) -> Result<(), &'static str> {
     let mut destination_address = destination;
     for byte_index in 0..source_length {
         let byte = cpu.read8(source.wrapping_add(byte_index as u32));
-        let mut remaining_bits = 8u32;
-        while remaining_bits >= u32::from(source_width) {
-            let shift = remaining_bits - u32::from(source_width);
-            let unit = (u32::from(byte) >> shift) & mask;
+        // Source units are packed least-significant unit first (mGBA/BIOS behaviour).
+        let mut bits_remaining = 8u32;
+        let mut value = u32::from(byte);
+        while bits_remaining >= u32::from(source_width) {
+            let unit = value & mask;
+            value >>= source_width;
             // The offset is added to non-zero units; the zero flag extends it to zeroes too.
             let unit = if unit != 0 || offset_zeroes {
                 unit.wrapping_add(offset_value)
@@ -523,7 +536,7 @@ fn bit_unpack(cpu: &mut Cpu) -> Result<(), &'static str> {
                 output_unit = 0;
                 output_bits = 0;
             }
-            remaining_bits -= u32::from(source_width);
+            bits_remaining -= u32::from(source_width);
         }
     }
     if output_bits > 0 {
@@ -666,6 +679,99 @@ mod tests {
         assert!(super::call(&mut cpu, 0x11, 0x0800_0000).is_ok());
         assert_eq!(cpu.read8(0x0200_0000), b'A');
         assert_eq!(cpu.read8(0x0200_0003), b'A');
+    }
+
+    /// Writes `bytes` into the CPU's address space.
+    fn write_bytes(cpu: &mut Cpu, address: u32, bytes: &[u8]) {
+        for (index, byte) in bytes.iter().enumerate() {
+            cpu.write8(address + index as u32, *byte);
+        }
+    }
+
+    /// A two-leaf Huffman tree: `0` emits the first byte, `1` emits the second.
+    fn huffman_fixture(header_unit: u8, left: u8, right: u8, bitstream: u32) -> Vec<u8> {
+        let size = 4u32;
+        let header = (size << 8) | 0x20 | u32::from(header_unit);
+        let mut data = header.to_le_bytes().to_vec();
+        data.push(1); // tree bytes = 2 * 1 + 1 = 3
+        data.push(0xC0); // root: both children are terminal, offset 0
+        data.push(left);
+        data.push(right);
+        data.extend_from_slice(&bitstream.to_le_bytes());
+        data
+    }
+
+    #[test]
+    fn huffman_decompresses_eight_bit_units() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        // Bits 0,1,1,0 select A, B, B, A.
+        let data = huffman_fixture(8, b'A', b'B', 0x6000_0000);
+        write_bytes(&mut cpu, 0x0300_0000, &data);
+        cpu.regs[0] = 0x0300_0000;
+        cpu.regs[1] = 0x0200_0000;
+        assert!(super::call(&mut cpu, 0x13, 0x0800_0000).is_ok());
+        assert_eq!(
+            [
+                cpu.read8(0x0200_0000),
+                cpu.read8(0x0200_0001),
+                cpu.read8(0x0200_0002),
+                cpu.read8(0x0200_0003),
+            ],
+            *b"ABBA"
+        );
+    }
+
+    #[test]
+    fn huffman_packs_four_bit_units_low_nibble_first() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        // Same symbol sequence A,B,B,A,A,B,B,A; each byte packs the first unit low.
+        let data = huffman_fixture(4, 0x0A, 0x0B, 0x6600_0000);
+        write_bytes(&mut cpu, 0x0300_0000, &data);
+        cpu.regs[0] = 0x0300_0000;
+        cpu.regs[1] = 0x0200_0000;
+        assert!(super::call(&mut cpu, 0x13, 0x0800_0000).is_ok());
+        let bytes: Vec<u8> = (0..4).map(|index| cpu.read8(0x0200_0000 + index)).collect();
+        assert_eq!(bytes, [0xBA, 0xAB, 0xBA, 0xAB]);
+    }
+
+    #[test]
+    fn bit_unpack_reads_source_units_least_significant_first() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        // 0b00011011 with 2-bit source units is 3, 2, 1, 0 from the low end.
+        cpu.write8(0x0300_0000, 0b0001_1011);
+        cpu.write16(0x0300_0010, 1); // source length in bytes
+        cpu.write8(0x0300_0012, 2); // source unit width
+        cpu.write8(0x0300_0013, 8); // destination unit width
+        cpu.write32(0x0300_0014, 0); // no offset
+        cpu.regs[0] = 0x0300_0000;
+        cpu.regs[1] = 0x0200_0000;
+        cpu.regs[2] = 0x0300_0010;
+        assert!(super::call(&mut cpu, 0x10, 0x0800_0000).is_ok());
+        let bytes: Vec<u8> = (0..4).map(|index| cpu.read8(0x0200_0000 + index)).collect();
+        assert_eq!(bytes, [3, 2, 1, 0]);
+
+        // Zero-data flag set: the offset applies to zero units too.
+        cpu.write32(0x0300_0014, 0x8000_0001);
+        assert!(super::call(&mut cpu, 0x10, 0x0800_0000).is_ok());
+        let bytes: Vec<u8> = (0..4).map(|index| cpu.read8(0x0200_0000 + index)).collect();
+        assert_eq!(bytes, [4, 3, 2, 1]);
+    }
+
+    #[test]
+    fn rl_uncompress_pads_the_destination_to_a_word_boundary() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        let data = [0x30, 0x03, 0x00, 0x00, 0x02, b'X', b'Y', b'Z'];
+        write_bytes(&mut cpu, 0x0300_0000, &data);
+        for offset in 0..4 {
+            cpu.write8(0x0200_0000 + offset, 0xEE);
+        }
+        cpu.regs[0] = 0x0300_0000;
+        cpu.regs[1] = 0x0200_0000;
+        assert!(super::call(&mut cpu, 0x14, 0x0800_0000).is_ok());
+        assert_eq!(cpu.read8(0x0200_0000), b'X');
+        assert_eq!(cpu.read8(0x0200_0001), b'Y');
+        assert_eq!(cpu.read8(0x0200_0002), b'Z');
+        assert_eq!(cpu.read8(0x0200_0003), 0, "padding byte");
     }
 
     #[test]
