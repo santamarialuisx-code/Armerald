@@ -788,6 +788,9 @@ struct Seed {
     address: u32,
     mode: Mode,
     source: DiscoverySource,
+    /// Halfword-aligned Thumb entries are legal for a validated pointer table (`mov pc`
+    /// tables store even Thumb targets); for a lone data pointer they are too weak.
+    allow_halfword: bool,
 }
 
 /// Outcome of checking a queued entry before exploring it.
@@ -929,6 +932,17 @@ impl<'rom> Engine<'rom> {
     /// `bl` or a resolved `bx` must not be demoted to a speculative literal pointer just
     /// because the speculative one was queued first.
     fn seed(&mut self, address: u32, mode: Mode, source: DiscoverySource) {
+        self.seed_evidence(address, mode, source, false);
+    }
+
+    /// Queues an entry, optionally accepting a halfword-aligned Thumb target.
+    fn seed_evidence(
+        &mut self,
+        address: u32,
+        mode: Mode,
+        source: DiscoverySource,
+        allow_halfword: bool,
+    ) {
         let Some(normalized) = normalize_rom_address(address) else {
             return;
         };
@@ -936,6 +950,7 @@ impl<'rom> Engine<'rom> {
             return;
         }
         if let Some(existing) = self.queued.get_mut(&normalized) {
+            existing.allow_halfword |= allow_halfword;
             if priority(source) > priority(existing.source) {
                 existing.source = source;
                 existing.mode = mode;
@@ -948,6 +963,7 @@ impl<'rom> Engine<'rom> {
                 address: normalized,
                 mode,
                 source,
+                allow_halfword,
             },
         );
         self.seeds.push_back(normalized);
@@ -1017,7 +1033,7 @@ impl<'rom> Engine<'rom> {
             seed.source,
             DiscoverySource::LiteralPointer | DiscoverySource::PointerTable
         );
-        if weak && seed.address % 4 != 0 {
+        if weak && !seed.allow_halfword && seed.address % 4 != 0 {
             // Compilers align function entries to words even in Thumb code; a halfword
             // address found inside a data structure is far more often table data.
             return SeedCheck::Rejected(
@@ -2392,6 +2408,14 @@ impl<'rom> Engine<'rom> {
         let Some(normalized) = normalize_rom_address(source) else {
             return;
         };
+        self.register_copy(normalized, destination, length, site);
+    }
+
+    /// Records a copy whose source, destination and length are all constants.
+    fn register_copy(&mut self, source: u32, destination: u32, length: usize, site: u32) {
+        let Some(normalized) = normalize_rom_address(source) else {
+            return;
+        };
         if self.rom.offset_of(normalized).is_none() || !in_writable_ram(destination) {
             return;
         }
@@ -2721,14 +2745,19 @@ impl<'rom> Engine<'rom> {
         {
             return false;
         }
-        let mut entries = 0u32;
-        let mut targets: Vec<(u32, Mode)> = Vec::new();
-        while entries < MAX_POINTER_TABLE_ENTRIES {
-            let entry_address = base.wrapping_add(entries * 4);
+
+        // Collect the whole candidate run first: the instruction set is a property of the
+        // table, not of one word. An even target is not necessarily ARM, because a Thumb
+        // `mov pc, rN` table stores even Thumb addresses (only `bx`/`blx` interwork).
+        let mut targets: Vec<u32> = Vec::new();
+        for entry in 0..MAX_POINTER_TABLE_ENTRIES {
+            let entry_address = base.wrapping_add(entry * 4);
             let Some(word) = read_word(self.rom, entry_address) else {
                 break;
             };
-            let Some((target, mode)) = code_pointer(word) else {
+            // Do not use `code_pointer` here: it rejects even words that are not 4-byte
+            // aligned, but a Thumb `mov pc` table stores such even Thumb targets.
+            let Some(target) = normalize_rom_address(word & !1) else {
                 break;
             };
             let Some(offset) = self.rom.offset_of(target) else {
@@ -2737,24 +2766,56 @@ impl<'rom> Engine<'rom> {
             if matches!(self.classes[offset], DATA | COPIED | SUSPECT) {
                 break;
             }
-            if self.classes[offset] != CODE && !self.plausible_entry(target, mode) {
-                break;
-            }
-            targets.push((target, mode));
-            entries += 1;
+            targets.push(target);
         }
-        if entries < 2 {
+        if targets.len() < 2 {
             return false;
         }
 
-        self.mark_data(base, entries as usize * 4);
+        let Some(mode) = self.table_mode(&targets) else {
+            return false;
+        };
+        self.mark_data(base, targets.len() * 4);
         let mut queued = HashSet::new();
-        for (target, mode) in targets {
+        for target in targets {
             if !self.function_at.contains_key(&target) && queued.insert(target) {
-                self.seed(target, mode, DiscoverySource::PointerTable);
+                self.seed_evidence(target, mode, DiscoverySource::PointerTable, true);
             }
         }
         true
+    }
+
+    /// Picks the instruction set a pointer table uses.
+    ///
+    /// Odd words are Thumb pointers and settle it; even words may belong to either state,
+    /// so try ARM first (the common case) and fall back to Thumb when the whole run only
+    /// validates as Thumb. Every entry must agree, which rejects tables that mix modes.
+    fn table_mode(&self, entries: &[u32]) -> Option<Mode> {
+        for mode in [Mode::Arm, Mode::Thumb] {
+            let mut all = true;
+            for &target in entries {
+                let Some(offset) = self.rom.offset_of(target) else {
+                    all = false;
+                    break;
+                };
+                if !matches!(self.classes[offset], CODE) && !self.plausible_entry(target, mode) {
+                    all = false;
+                    break;
+                }
+                if self.classes[offset] == CODE {
+                    if let Some(&index) = self.function_at.get(&target) {
+                        if self.functions[index].mode != mode {
+                            all = false;
+                            break;
+                        }
+                    }
+                }
+            }
+            if all {
+                return Some(mode);
+            }
+        }
+        None
     }
 
     /// Scans a data structure the code references for embedded Thumb code pointers.
@@ -2765,10 +2826,19 @@ impl<'rom> Engine<'rom> {
     /// are found. The candidate still has to pass [`Self::plausible_entry`] before it
     /// becomes a function.
     fn scan_data_window(&mut self, address: u32) {
+        // A code pointer (odd Thumb address) is not a data window, and a data window is
+        // scanned in whole 32-bit pointers. Both guards matter: marking an odd byte as data
+        // used to poison the instruction that contained it.
+        if address & 1 != 0 {
+            return;
+        }
         let Some(base) = normalize_rom_address(address) else {
             return;
         };
-        if !self.scanned_windows.insert(base) {
+        if base % 4 != 0 || !self.scanned_windows.insert(base) {
+            return;
+        }
+        if self.function_at.contains_key(&base) {
             return;
         }
         if let Some(offset) = self.rom.offset_of(base) {
@@ -2882,7 +2952,13 @@ fn looks_like_code(rom: &Rom, start: u32, mode: Mode) -> bool {
     let mut address = start;
     let mut instructions = 0usize;
     let mut always = 0usize;
-    for index in 0..WEAK_SEED_LOOKAHEAD {
+    let mut jumps = 0usize;
+    let mut visited = std::collections::BTreeSet::new();
+    for _ in 0..WEAK_SEED_LOOKAHEAD {
+        if !visited.insert(address) {
+            // A loop that never reaches a trusted terminator is not evidence of code.
+            return false;
+        }
         if address % alignment(mode) != 0 {
             return false;
         }
@@ -2902,7 +2978,7 @@ fn looks_like_code(rom: &Rom, start: u32, mode: Mode) -> bool {
         if decoded.instruction.condition == Condition::Nv || decoded.instruction.is_undefined() {
             return false;
         }
-        if index == 0 && decoded.instruction.condition != Condition::Al {
+        if instructions == 0 && decoded.instruction.condition != Condition::Al {
             // Pointer tables decode as condition-`EQ` ARM instructions; a real function
             // begins with an unconditional instruction.
             return false;
@@ -2915,6 +2991,23 @@ fn looks_like_code(rom: &Rom, start: u32, mode: Mode) -> bool {
             // ARM code is overwhelmingly unconditional; data words have arbitrary
             // condition fields, so a low `al` share is the tell.
             return arm_condition_share_ok(always, instructions, mode);
+        }
+        // Jump tables commonly use small case blocks that end in a forward `b` to a shared
+        // epilogue. Follow that edge instead of walking into the next case block; otherwise
+        // every such table target looks like an endless run and is rejected.
+        if let Op::Branch {
+            target,
+            link: false,
+        } = decoded.instruction.op
+        {
+            if decoded.instruction.condition.is_always() && target > address {
+                jumps += 1;
+                if jumps > 8 {
+                    return false;
+                }
+                address = target;
+                continue;
+            }
         }
         address = address.wrapping_add(u32::from(decoded.size));
     }

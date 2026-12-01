@@ -20,7 +20,7 @@ use armerald_core::Rom;
 
 /// Bumped whenever the emitted code changes shape (emitter, analyser output or the runtime
 /// ABI the emitted code targets), so stale `OUT_DIR` output is rebuilt.
-const CODEGEN_VERSION: u32 = 10;
+const CODEGEN_VERSION: u32 = 11;
 
 /// Relative path of the expected cartridge image from the crate directory.
 const DEFAULT_ROM: &str = "../../rom/Pokemon - Edicion Esmeralda (Spain).gba";
