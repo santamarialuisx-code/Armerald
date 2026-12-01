@@ -20,17 +20,19 @@ DMA, interrupts, Flash save, real-time clock).
 | M1 | Loader, `rom-info`, ARM/Thumb disassembler | ✅ done |
 | M2 | Complete ARMv4 / Thumb-1 decoder | ✅ done |
 | M3 | Static analysis, function discovery, coverage report | ✅ done |
-| M4 | Rust code generation | ⏳ planned |
-| M5 | Hardware runtime (PPU, IRQ, DMA, BIOS HLE) | ⏳ planned |
+| M4 | Rust code generation, runtime bootstrap, boot to first VBlank | ✅ done |
+| M5 | Hardware runtime (PPU, full timing, save, player loop) | ⏳ planned |
 | M6 | Playable: title → intro → first battle, save/load | ⏳ planned |
 | M7 | Audio, input, save states, packaging | ⏳ planned |
 
-M0–M3 are done: every crate exists, `rom-info` and `disasm` work against the real
+M0–M4 are done: every crate exists, `rom-info` and `disasm` work against the real
 cartridge, the ARMv4T decoder is complete (undecodable encodings are reported as
-`undefined`, never guessed), `armerald analyze` discovers 4 526 functions and writes
-`symbols.json` plus a coverage report that lists every destination it could not resolve,
-and the test suite is green with golden snapshots guarding the disassembly text. See
-[`docs/ROADMAP.md`](docs/ROADMAP.md).
+`undefined`, never guessed), `armerald analyze` discovers 4 527 functions and writes
+`symbols.json` plus a coverage report that lists every destination it could not resolve, and
+`emerald-gen` recompiles the whole image into a 27 MB Rust module that boots from the
+cartridge entry point to the first VBlank-synchronised main-loop iteration (221 771 block
+entries, 1 335 882 instructions, 35 BIOS calls, 8 interrupts, 0 faults, 0 unresolved
+destinations). The test suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Requirements
 
@@ -96,10 +98,10 @@ and the test suite is green with golden snapshots guarding the disassembly text.
    ```
 
    ```text
-   functions    4 526 (17 ARM, 4 509 Thumb)
-   instructions 156 629
-   coverage     code 336 302 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 248 B
-   unresolved   5 264 destinations
+   functions    4 527 (18 ARM, 4 509 Thumb)
+   instructions 156 633
+   coverage     code 336 318 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 232 B
+   unresolved   5 265 destinations
    symbols      overlay 'symbols.toml' applied
    wrote        gen/symbols.json
                 gen/coverage.md
@@ -107,8 +109,24 @@ and the test suite is green with golden snapshots guarding the disassembly text.
 
    `gen/coverage.md` explains every bucket, shows the per-bank distribution and lists every
    destination the traversal could not resolve; `gen/symbols.json` is the function list
-   that code generation will consume. Most of the 16 MiB cartridge is compressed data, so
+   that code generation consumes. Most of the 16 MiB cartridge is compressed data, so
    it stays unclassified instead of being guessed as code.
+
+5. Generate Rust for the whole image and inspect it:
+
+   ```powershell
+   cargo run -p armerald-cli -- emit "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+   ```
+
+   ```text
+   generated     gen/generated.rs (25.9 MiB)
+   module        4 527 functions · 22 068 basic blocks · 156 633 instructions
+   folded        10 561 PC-relative loads
+   symbols       overlay 'symbols.toml' applied
+   ```
+   `emerald-gen` runs the same pipeline from its `build.rs`; `cargo test -p emerald-gen
+   --test boot -- --nocapture` executes the result from the entry point until the first
+   completed VBlank iteration (see `docs/ROADMAP.md` M4 for the measured trace).
 
 ### Commands
 
@@ -117,6 +135,7 @@ and the test suite is green with golden snapshots guarding the disassembly text.
 | `armerald rom-info <rom> [--json]` | Header, SHA-1, entry point, logo check, save media and RTC driver. Exits non-zero when the image is invalid. |
 | `armerald disasm <rom> --mode arm\|thumb --addr <addr> --count <n>` | Disassembles `n` instructions from an absolute address. Thumb addresses with bit 0 set are normalised (interworking). |
 | `armerald analyze <rom> [--out <dir>] [--symbols <file>]` | Recursive descent from the reset, calls, interrupts and pointers; writes `<dir>/symbols.json` and `<dir>/coverage.md` (default `<dir>` is `gen`). `--no-pointer-tables` / `--no-literal-pointers` / `--no-jump-tables` run the conservative variants. |
+| `armerald emit <rom> [--out <dir>] [--symbols <file>] [--no-fold-pools] [--no-jump-tables] [--deny-interpreter-fallback]` | Runs the analyser and the code generator and writes `<dir>/generated.rs` (default `gen`). The same output `emerald-gen`'s build script compiles. |
 | `-v` / `-vv` | Info / debug logging (`RUST_LOG` also works). |
 
 ## Repository layout
@@ -130,9 +149,10 @@ crates/
   armerald-analyze/        CFG, function discovery, coverage           (M3)
   armerald-codegen/        Rust emission                               (M4)
   armerald-hw/             memory map and register addresses
-  armerald-rt/             bus, PPU, APU, DMA, timers, IRQ, save, RTC   (M5)
+  armerald-rt/             bus, CPU banks, flags, BIOS HLE, interpreter (M4)
+                           PPU, APU, timers, save, RTC                 (M5)
   armerald-player/         window, audio, input, frame loop            (M5–M7)
-  emerald-gen/             the game crate; build.rs drives the recompiler
+  emerald-gen/             the game crate; build.rs drives the recompiler (M4)
   armerald-cli/            the `armerald` binary
 docs/                      ROM dossier, architecture, hardware, roadmap, legal
 symbols.toml               editable symbol overlay (generated names → human names)
@@ -150,7 +170,7 @@ cargo test --workspace
 
 CI runs the same three checks on Linux and Windows. The suite never needs the cartridge: the
 loader is exercised with a synthetic 16 MiB fixture and the disassembler with hand-encoded
-blocks. Three extra layers light up when the files are present:
+blocks. Four extra layers light up when the files are present:
 
 ```powershell
 # Walk the first 64 KiB of your own dump in both instruction sets.
@@ -159,6 +179,9 @@ cargo test -p armerald-arm --test real_images -- --nocapture
 
 # Analyse the cartridge twice and assert the graph and symbols.json are deterministic.
 cargo test -p armerald-analyze --test real_rom -- --nocapture
+
+# Compile the generated module and boot it to the first VBlank-synchronised iteration.
+cargo test -p emerald-gen --test boot -- --nocapture
 
 # Regenerate the disassembler golden files after an intentional change.
 $env:ARMERALD_UPDATE_SNAPSHOTS = "1"

@@ -190,9 +190,23 @@ the `swi` instruction, so `armerald-rt` implements the subset the game uses:
 
 `SoftReset` (0x00), `RegisterRamReset` (0x01), `Halt` (0x02), `Stop` (0x03),
 `IntrWait` (0x04), `VBlankIntrWait` (0x05), `Div` (0x06), `DivArm` (0x07), `Sqrt` (0x08),
-`CpuSet` (0x0B), `CpuFastSet` (0x0C), `GetBiosChecksum` (0x0D), `BgAffineSet` (0x0E),
-`ObjAffineSet` (0x0F), `BitUnPack` (0x10), `LZ77UnCompWram` (0x11),
-`LZ77UnCompVram` (0x12), `RLUnCompWram` (0x14), `RLUnCompVram` (0x15), `SoundBias` (0x19).
+`ArcTan`/`ArcTan2` (0x09/0x0A), `CpuSet` (0x0B), `CpuFastSet` (0x0C),
+`GetBiosChecksum` (0x0D), `BgAffineSet` (0x0E), `ObjAffineSet` (0x0F), `BitUnPack` (0x10),
+`LZ77UnCompWram` (0x11), `LZ77UnCompVram` (0x12), `HuffUnComp` (0x13),
+`RLUnCompWram` (0x14), `RLUnCompVram` (0x15), `Diff8bitUnFilterWram` (0x16),
+`Diff8bitUnFilterVram` (0x17), `Diff16bitUnFilter` (0x18), `SoundBias` (0x19), and the
+sound-driver SWIs as no-ops (0x1A–0x1F).
 
-`Halt` and `IntrWait` are the ones to implement first: the game reaches its first VBlank
-through them, and a wrong implementation hangs the console immediately.
+Two format details matter and were fixed while booting the real image (they match GBATEK,
+whose prose is easy to invert):
+
+* **LZ77** flag bytes are consumed **most significant bit first**; a **zero** flag bit means
+  one literal byte, a **one** bit means a run of `(first >> 4) + 3` bytes copied from
+  `output - (raw12 + 1)`. The displacement is stored biased by one.
+* **RL** uses one flag byte per run: bits 0–6 are the length (literal length − 1, run
+  length − 3) and bit 7 selects literal (0) or repeated byte (1).
+
+`Halt` and `IntrWait` are the ones to implement first: a wrong implementation hangs the
+console immediately. On this cartridge, however, the startup path and the main loop do not
+use them — they poll a VBlank flag set by the game's own IRQ handler, so the boot acceptance
+run measures that handshake instead (see `docs/ROADMAP.md`, M4).

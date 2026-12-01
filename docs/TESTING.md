@@ -11,6 +11,8 @@ answers a different question.
 | Real cartridge scan | Does the decoder survive 64 KiB of real code and data without panicking? | `crates/armerald-arm/tests/real_images.rs` |
 | Analyzer graph | Does recursive descent find the right functions, resolve the right edges and classify data? | `crates/armerald-analyze/tests/analysis.rs` |
 | Analyzer determinism | Is `symbols.json` byte-identical across runs? | same file |
+| Code emission | Does each lowering rule produce the intended Rust? | `crates/armerald-codegen/tests/emission.rs` |
+| Boot acceptance | Does the real generated module execute from the entry point without desynchronising? | `crates/emerald-gen/tests/boot.rs` |
 | Public test ROMs | Does the decoder survive *other people's* code? | `crates/armerald-arm/tests/real_images.rs`, `test-roms/` |
 | Differential runs (M5+) | Does the emulated machine match a reference emulator? | planned |
 | Determinism | Same input, same frame hash? | planned |
@@ -100,6 +102,36 @@ Get-FileHash gen/symbols.json -Algorithm SHA256
 ```
 
 The measured transcript is recorded in `docs/ROADMAP.md` (M3).
+
+## Code generation
+
+Two layers, because lowering bugs and runtime bugs look different:
+
+* `crates/armerald-codegen/tests/emission.rs` builds minimal valid images from hand-encoded
+  words and checks the emitted Rust: one function per discovered entry, ARM/Thumb call
+  linkage (`bl` return address, Thumb bit 0), literal-pool folding and its opt-out, PC
+  arithmetic, the two edges of a conditional return, deterministic output, the ROM hash check
+  and a faulting entry. It needs no cartridge and runs in milliseconds.
+* `crates/emerald-gen/tests/boot.rs` is the M4 acceptance run. `emerald-gen`'s build script
+  analyses the dump, applies `symbols.toml` and compiles a ~27 MB generated module as part of
+  the crate; the test then executes it from `0x08000204` with a breakpoint on the second
+  entry into the game's `WaitForVBlank` (the first completed VBlank-synchronised main-loop
+  iteration). It asserts that every executed block is in `DISPATCH_BLOCKS`, that no indirect
+  destination was unresolved, that no fault occurred, that the breakpoint address really
+  holds `push {lr}` in the image, and that the interpreter fallback ran (the Flash library's
+  copied routine and the IWRAM interrupt dispatcher). It skips with a note when the crate was
+  built without `ARMERALD_ROM`.
+
+```powershell
+$env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+cargo test -p emerald-gen --test boot -- --nocapture
+```
+
+The first build after touching the runtime or the code generator takes about two minutes:
+`cargo check -p emerald-gen` has to type-check the generated module. Subsequent runs are
+under a second. `gen/generated.rs` is only a preview written by `armerald emit`; the build
+script writes its own copy under `OUT_DIR` and caches it by `CODEGEN_VERSION` + ROM SHA-1 +
+options, so bump `CODEGEN_VERSION` whenever the emitted text changes.
 
 ## Public test ROMs
 
