@@ -87,7 +87,13 @@ pub fn cartridge_path() -> Option<PathBuf> {
 ///
 /// Returns the loader error when the image exists but is not a valid cartridge.
 pub fn load_cartridge() -> Result<Option<Rom>, BootError> {
-    match cartridge_path() {
+    load_cartridge_from(cartridge_path())
+}
+
+/// Loads a cartridge from an explicit path (or reports absence), checking the revision the
+/// module was recompiled from.
+fn load_cartridge_from(path: Option<PathBuf>) -> Result<Option<Rom>, BootError> {
+    match path {
         Some(path) => {
             let rom = Rom::load(&path)?;
             if !IS_PLACEHOLDER && rom.sha1_hex() != ROM_SHA1 {
@@ -135,8 +141,8 @@ pub fn run_until_stop(cpu: &mut Cpu) -> Result<Step, armerald_core::RomError> {
 #[cfg(test)]
 mod tests {
     use super::{
-        IS_PLACEHOLDER, RECOMPILED_BLOCKS, RECOMPILED_FUNCTIONS, RECOMPILED_INSTRUCTIONS,
-        cartridge_path, load_cartridge,
+        BootError, IS_PLACEHOLDER, RECOMPILED_BLOCKS, RECOMPILED_FUNCTIONS,
+        RECOMPILED_INSTRUCTIONS, cartridge_path, load_cartridge, load_cartridge_from,
     };
 
     #[test]
@@ -166,5 +172,38 @@ mod tests {
             assert!(path.is_file());
             assert!(load_cartridge().expect("the dump must load").is_some());
         }
+    }
+
+    /// A valid but different cartridge image (same header shape, different bytes).
+    fn synthetic_image() -> Vec<u8> {
+        let mut image = vec![0u8; 0x10000];
+        image[0..4].copy_from_slice(&0xEA00_007Fu32.to_le_bytes());
+        image[0x04..0xA0].fill(0x5A);
+        image[0xA0..0xAC].copy_from_slice(b"POKEMON EMER");
+        image[0xAC..0xB0].copy_from_slice(b"BPES");
+        image[0xB0..0xB2].copy_from_slice(b"01");
+        image[0xB2] = 0x96;
+        let mut sum: u8 = 0;
+        for byte in &image[0xA0..=0xBC] {
+            sum = sum.wrapping_sub(*byte);
+        }
+        image[0xBD] = sum.wrapping_sub(0x19);
+        image
+    }
+
+    #[test]
+    fn a_different_cartridge_is_rejected() {
+        if IS_PLACEHOLDER {
+            return;
+        }
+        // Keep the fixture inside the workspace: the OS temp directory is not writable
+        // under the sandbox this project is developed in.
+        let directory = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/tests");
+        std::fs::create_dir_all(&directory).expect("create test directory");
+        let path = directory.join(format!("revision-{}.gba", std::process::id()));
+        std::fs::write(&path, synthetic_image()).expect("write synthetic image");
+        let error = load_cartridge_from(Some(path.clone())).expect_err("must reject the revision");
+        assert!(matches!(error, BootError::Revision { .. }));
+        std::fs::remove_file(&path).expect("remove synthetic image");
     }
 }
