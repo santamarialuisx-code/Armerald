@@ -8,5 +8,6 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+armerald-arm.workspace = true
 armerald-hw.workspace = true
 tracing.workspace = true
