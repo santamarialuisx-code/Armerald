@@ -48,13 +48,13 @@ it without breaking anything.
 | --- | --- | --- |
 | `armerald-core` | Loads the image, validates size/header/checksum, exposes SHA-1, header fields, cartridge↔offset mapping and the save-media detection by library signature. Knows nothing about hardware. | M1 (done) |
 | `armerald-arm` | ARMv4T decoder (ARM + Thumb-1) producing a typed instruction tree, plus assembly text rendering. Knows nothing about memory. | M1 skeleton, M2 complete |
-| `armerald-analyze` | Recursive-descent control-flow analysis, function discovery, jump tables, ARM/Thumb interworking, data-vs-code classification, coverage report. | M3 |
+| `armerald-analyze` | Recursive-descent control-flow analysis, function discovery, jump tables, ARM/Thumb interworking, data-vs-code classification, coverage report, and the `symbols.toml` overlay. | M3 (done) |
 | `armerald-codegen` | Emits Rust functions from the analyzed graph: basic blocks, direct calls, dispatch tables, literal-pool folding. | M4 |
 | `armerald-hw` | Dictionary of hardware facts: memory map and register addresses. No state, no `unsafe`. | M5 |
 | `armerald-rt` | The machine itself: bus with wait states, PPU, APU, DMA, timers, IRQ controller, BIOS HLE, Flash 1 MiB save, SII real-time clock. | M5 |
 | `armerald-player` | Native frontend: `winit` window, framebuffer presentation, `cpal` audio, gamepad/keyboard input, frame loop, save states. | M5–M7 |
 | `emerald-gen` | The game crate. Its `build.rs` drives the recompiler and writes the generated module into `OUT_DIR`; the crate `include!`s it. | M4 |
-| `armerald-cli` | The `armerald` binary: `rom-info`, `disasm`, and later `analyze`, `emit`, `build`, `run`. | M1 (partially) |
+| `armerald-cli` | The `armerald` binary: `rom-info`, `disasm`, `analyze`, and later `emit`, `build`, `run`. | M1, M3 (done) |
 
 The dependency arrows only point "downwards": no library crate ever depends on the CLI, and
 `armerald-core`/`armerald-arm` depend on nothing but their own inputs. That keeps them
@@ -75,9 +75,10 @@ ROM → loader → decoder → analyzer → codegen → emerald-gen → armerald
    address into an `Instruction`. Branch targets are resolved to absolute addresses here,
    because the PC pipeline offset (`+8` / `+4`) is a property of the encoding, not of the
    analyzer.
-3. **Analyze.** The analyzer walks from known roots (entry point, interrupt vector, vector
-   tables, literal pools) and builds basic blocks and a function list, recording every
-   destination it could not resolve statically.
+3. **Analyze.** The analyzer walks from known roots (header branch, entry point, direct
+   calls, interrupt vectors, stored callbacks, literal code pointers and referenced pointer
+   tables) and builds basic blocks and a function list, recording every destination it
+   could not resolve statically. §2.1 describes the pass in detail.
 4. **Emit.** The code generator turns each function into Rust: one `fn` per detected
    function, `match`/`loop` per basic block, direct calls where the target is known, table
    dispatch elsewhere.
@@ -89,6 +90,38 @@ ROM → loader → decoder → analyzer → codegen → emerald-gen → armerald
 Everything in steps 2–4 is a pure function of the ROM bytes, so the pipeline is
 reproducible and cacheable.
 
+### 2.1 The analysis pass
+
+`armerald analyze` is a single deterministic pass over the image:
+
+* **Roots.** The ARM branch at `0x08000000` and the header entry point are seeded first.
+  Direct `bl` targets become functions as they are found. The pass also recognises IRQ
+  handlers written to `0x03007FFC`, constant `bx`/`ldr pc` tail calls, cartridge code
+  pointers stored into writable RAM (callbacks and task functions), code pointers found in
+  literal pools, and function-pointer tables (runs of code pointers) in data the discovered
+  code references. The last three are heuristics, but an entry only becomes a function when
+  it *decodes as a function*: unconditional first instruction, no reserved encoding, a
+  plausible boundary before it, and a memory access or branch instead of an endless run of
+  shifts.
+* **Blocks.** Instructions are decoded at their address. A block ends at an unconditional
+  or conditional branch, a return (`bx lr`, `pop {pc}`, `mov pc, lr`, `subs pc, lr, #4`),
+  an unresolved indirect jump, an undefined encoding, a data boundary or the block bound.
+  A branch that lands in the middle of an already decoded run **splits** that block, so the
+  bytes are decoded once and the CFG still has a boundary to land on.
+* **Constants.** Within a block, PC-relative literal loads, `adr`-style adds, immediate
+  moves and simple ALU chains are tracked, which resolves `bx rN`, `mov pc, rN` and
+  `ldr pc, [pc, #imm]` when the value is statically known. A literal's *value* is also
+  inspected: a ROM address whose words form a run of code pointers is treated as a
+  dispatcher, and a code pointer stored into RAM is treated as a callback installation.
+* **Classification.** Every byte is `code`, `data`, `suspect`, `copied-code` or
+  unclassified. Literal-pool words, table words, constant cartridge reads, the header and
+  zero padding are data; a reachable encoding that is not ARMv4T is suspect. ARM data
+  words carry a random condition field, so code candidates are also required to be
+  overwhelmingly unconditional.
+* **Report.** `symbols.json` carries the function list, coverage buckets, per-bank
+  distribution, unresolved destinations, copy sites and warnings; `coverage.md` is the
+  human rendering. Every collection is sorted, so the output is byte-identical across runs.
+
 ---
 
 ## 3. The three problems the design is built around
@@ -99,29 +132,35 @@ Function tables and data-held pointers make the static call graph incomplete. Th
 in order of preference:
 
 1. **Resolve statically.** Literal pools that contain pointers into the cartridge, jump
-   tables addressed by `add pc, pc, rn, lsl #2`, and `bx` whose register is provably a
-   constant are resolved during analysis (M3).
+   tables addressed by `add pc, pc, rn, lsl #2` or `ldr pc, [pc, rn, lsl #2]`, stored
+   callbacks and `bx` whose register is provably a constant are resolved during analysis
+   (M3).
 2. **Dispatch at runtime.** A generated dispatcher checks that an indirect destination
    belongs to a recompiled function and jumps there, so an unresolved pointer stays native.
 3. **Interpret the remainder.** Only destinations that are neither resolved nor in the
    recompiled set fall back to a small interpreter, with a counter and a log entry per
    address so the holes can be closed one by one. The fallback is a safety net, never the
-   engine.
+   engine. The analyzer writes the worklist for this: every unresolved destination with its
+   address, containing function, reason and disassembly.
 
 ### 3.2 Code copied into RAM
 
 Routines copied to IWRAM/EWRAM do not exist as recompilable code at their final address.
-The analyzer must detect copies into executable regions (`CpuSet`/`CpuFastSet`, DMA, or
-manual loops), recover the source blob, and recompile it at the destination address — or,
-where the copy is dynamic, mark it as interpreted. This is reported explicitly rather than
-silently guessed.
+The analyzer detects `CpuSet`/`CpuFastSet` calls whose source, destination and length are
+constants in one block, records the copy (source, destination, length, site) and marks the
+source range `copied-code` when it looks like a function. Recovery and recompilation of the
+blob at its destination, or an explicit "interpreted" marker for dynamic copies, is
+code-generation work (M4). Dynamic copies (DMA, loops) are not detected statically and stay
+in the unresolved list.
 
 ### 3.3 Data mistaken for code
 
-Recursive descent happily disassembles literal pools. Mitigations: only follow reachable
-destinations, validate instruction sequences, prefer classifying a range as data when the
-decoding is ambiguous, and emit an explicit list of "suspect" regions in the coverage
-report instead of generating code for them.
+Recursive descent happily disassembles literal pools. Mitigations in place: only reachable
+destinations are followed, instruction sequences are validated before a speculative root
+becomes a function, a reachable run that does not decode is stopped and reported, ARM
+pointer tables are rejected by requiring an unconditional first instruction, long runs with
+no memory access or branch are demoted to suspect, and the coverage report lists suspect
+regions instead of generating code for them.
 
 ---
 
@@ -197,13 +236,16 @@ crate actually uses them (Cargo warns about unused workspace dependencies):
 
 | Crate | Version | Needed by |
 | --- | --- | --- |
-| `toml` | `=1.2.3` | M3, reading `symbols.toml` |
 | `bitflags` | `=2.13.2` | M5, typed I/O registers |
 | `bytemuck` | `=1.25.2` | M5, framebuffer transfer |
 | `winit` | `=0.30.13` | M5, window and input |
 | `pixels` | `=0.17.2` | M5, framebuffer presentation |
 | `cpal` | `=0.18.2` | M7, audio output |
 | `gilrs` | `=0.11.2` | M7, gamepad input |
+
+`symbols.toml` turned out not to need the `toml` crate: the overlay is a small, documented
+subset (four tables of string pairs), and a purpose-built parser gives the line-addressed
+diagnostics the format needs without a dependency.
 
 ---
 

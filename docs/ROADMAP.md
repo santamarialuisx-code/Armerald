@@ -87,20 +87,53 @@ No panic anywhere, and the entry-point test reproduces the eight instructions in
 `docs/ROM.md`. The non-zero undefined share is data (literal pools, packed graphics, strings)
 being decoded as instructions by design — classifying it is M3's job.
 
-## M3 — Static analysis · **planned**
+## M3 — Static analysis · **done**
 
 Recursive descent from known roots, jump tables, interworking, data-vs-code.
 
-* Roots: entry point, IRQ handler pointers, vector tables, literal pools that point into
-  the cartridge.
-* Jump tables: `add pc, pc, rn, lsl #2` followed by a table of offsets; `tbb`-style patterns
-  do not exist on ARMv4T.
-* ARM/Thumb switching from `bx`/`blx` bit 0 and from literal values.
-* `symbols.toml` overlay applied on top of generated names.
-* Coverage report: percentage of ROM bytes classified, explicit list of unresolved
-  destinations.
+* `armerald-analyze` builds basic blocks and a function list from the header branch, the
+  header entry point, every direct `bl`, IRQ handlers written to `0x03007FFC`, resolved
+  constant `bx`/`ldr pc` tail calls, code pointers stored into writable RAM, literal-pool
+  code pointers and function-pointer tables found in data the discovered code references.
+  Every speculative entry is validated before it is explored, and a branch that lands
+  inside an already decoded run splits the block instead of duplicating instructions.
+* A constant tracker resolves `bx`, `mov pc` and `ldr pc` when the destination comes from a
+  literal, an `adr`, a ROM table or a short ALU chain; unresolved destinations are recorded
+  with their instruction.
+* Jump tables: `add pc, pc, rN, lsl #2` (a table of branch instructions) and
+  `ldr pc, [pc, rN, lsl #2]` (a table of absolute pointers). ARM/Thumb switching follows bit
+  0 of `bx` targets; `ldr pc`/`mov pc` do not switch state, because the ARM7TDMI does not
+  either.
+* Data-vs-code: literal pools, table words, constant cartridge reads and zero padding are
+  data; a reachable encoding that is not ARMv4T is suspect. Nothing is guessed: pointer
+  tables decode as condition-`EQ` words and are rejected by requiring an unconditional
+  first instruction, a plausible function boundary and a memory access or branch.
+* `symbols.toml` overlay: function names, data labels and comments, with line-addressed
+  parse errors, Rust-identifier validation, collision detection, and warnings for addresses
+  the analysis did not discover.
+* Coverage report: byte totals per class, a per-64-KiB-bank breakdown, the complete
+  unresolved-destination list, detected code copies, warnings, and a method/limits section.
 
-Acceptance: `armerald analyze` writes `symbols.json` plus a coverage summary.
+Acceptance — measured on the real dump, `gen/` output is git-ignored:
+
+```text
+cargo run -p armerald-cli -- analyze "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+rom          POKEMON EMER (BPES, 16 MiB, sha1 fe1558a3dcb0360ab558969e09b690888b846dd9)
+functions    4 526 (17 ARM, 4 509 Thumb)
+instructions 156 629
+coverage     code 336 302 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 248 B
+unresolved   5 264 destinations
+symbols      overlay 'symbols.toml' applied
+wrote        gen/symbols.json
+             gen/coverage.md
+```
+
+`symbols.json` is 2.6 MiB and `coverage.md` 503 KiB for this image. Both are deterministic:
+the same image and options produce byte-identical files. The code share is small because
+the cartridge is mostly compressed graphics, audio and map data; those bytes stay in the
+unclassified bucket instead of being claimed as code. The 5 264 unresolved destinations
+are the dispatcher/interpreter worklist for M4/M5. `armerald analyze --no-pointer-tables
+--no-literal-pointers` runs the conservative variant (direct roots only) for comparison.
 
 ## M4 — Code generation · **planned**
 

@@ -6,7 +6,7 @@
 # editable overlay that maps addresses to human names. It is versioned: the names are part
 # of the project's knowledge, unlike the generated code in `gen/`.
 #
-# Format (parsed from milestone M3 onwards; unknown keys are reported, not ignored):
+# Format (parsed by `armerald analyze`; unknown keys are reported, not ignored):
 #
 #   [functions]          address -> function name
 #   [data]               address -> data label name
@@ -14,7 +14,8 @@
 #
 # Rules:
 #   * Addresses are absolute GBA addresses, written as quoted `"0x..."` hex strings.
-#   * Names must be valid Rust identifiers (`[A-Za-z_][A-Za-z0-9_]*`).
+#   * Names must be valid Rust identifiers (`[A-Za-z_][A-Za-z0-9_]*`) and must be unique
+#     across [functions] and [data]; a collision with a generated name is an error.
 #   * An address that is not a discovered function is a warning, never a hard error.
 #   * Nothing here may encode addresses from another revision of the game; every entry
 #     must be discovered in *this* image (see docs/ROM.md).

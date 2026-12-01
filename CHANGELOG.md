@@ -6,10 +6,31 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Milestone M2: the decoder now covers the whole ARMv4T instruction set.
+Milestones M2 and M3 are in this section: the decoder covers the whole ARMv4T instruction
+set and the analyzer turns the image into a function graph plus a coverage report.
 
 ### Added
 
+- **Static analyser (`armerald-analyze`).** Recursive descent from the reset vector, the
+  header entry point, every direct `bl`, IRQ handlers installed at `0x03007FFC`, resolved
+  constant `bx`/`ldr pc` tail calls, code pointers stored into writable RAM, literal-pool
+  code pointers and function-pointer tables found in data the discovered code references.
+  It builds basic blocks with typed terminators, splits blocks when a branch lands inside a
+  decoded run, tracks constants to resolve indirect jumps, resolves ARM jump tables
+  (`add pc, pc, rN, lsl #2` and `ldr pc, [pc, rN, lsl #2]`), and records every destination
+  it cannot resolve. Speculative entries are validated before they are explored.
+- **`symbols.toml` overlay.** Function names, data labels and comments are parsed from the
+  documented TOML subset with line-addressed errors, Rust-identifier validation, duplicate
+  and collision detection, and warnings for addresses the analysis did not discover.
+- **`armerald analyze`.** Writes `symbols.json` (machine-readable function list, coverage
+  buckets, unresolved destinations, copy sites, warnings) and `coverage.md` (human report
+  with per-bank distribution and the full unresolved list). Deterministic: the same image
+  and options produce byte-identical files. `--no-pointer-tables`, `--no-literal-pointers`
+  and `--no-jump-tables` select conservative variants; `--out` and `--symbols` set paths.
+- **Analyser test suite.** Fourteen end-to-end tests over hand-built 32 KiB cartridges:
+  entry discovery, conditional branches, literal pools, interworking through `bx`, jump
+  tables, undefined encodings, IRQ handler detection, `CpuSet`/`CpuFastSet` copies, overlay
+  application and collisions, determinism and report schema, and the block bound.
 - **Complete ARMv4 / Thumb-1 coverage.** ARM: `swp`/`swpb`, `cdp`, `mcr`/`mrc`, `ldc`/`stc`,
   and every remaining data-processing/transfer corner (`msr` register and immediate forms,
   rotated immediates, `rrx`, register-specified shifts). Thumb-1: `sxth`/`sxtb`/`uxth`/`uxtb`,
@@ -31,6 +52,8 @@ Milestone M2: the decoder now covers the whole ARMv4T instruction set.
 
 ### Changed
 
+- The workspace now depends on `armerald-analyze` from the CLI, and `armerald-arm` re-exports
+  `CoprocessorOp` and `ExtensionKind` so consumers do not have to reach into the module.
 - `rom-info` now reports the **header type** bytes (fixed value `0x96`, main unit code,
   device type) in both the table and `--json`, so the report covers every field the brief
   lists.
@@ -46,6 +69,13 @@ Milestone M2: the decoder now covers the whole ARMv4T instruction set.
   `ldr r1, [pc, #0x10]` decoded as a register offset).
 - Empty `msr` write masks and `ldrsb`/`ldrsh`-shaped encodings with the load bit clear are
   now rejected instead of being rendered as valid stores.
+
+### Notes
+
+- Measured on the Spanish dump: 4 526 functions, 156 629 instructions, 336 302 bytes of code
+  (2.00 % of the image), 48 644 bytes of data, 22 suspect and 5 264 unresolved destinations.
+  The rest of the 16 MiB cartridge is compressed data and stays unclassified. The exact
+  transcript is in `docs/ROADMAP.md` (M3).
 
 ## [0.1.0] - 2026-11-30
 

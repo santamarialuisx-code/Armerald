@@ -19,15 +19,17 @@ DMA, interrupts, Flash save, real-time clock).
 | M0 | Workspace, toolchain, CI | ✅ done |
 | M1 | Loader, `rom-info`, ARM/Thumb disassembler | ✅ done |
 | M2 | Complete ARMv4 / Thumb-1 decoder | ✅ done |
-| M3 | Static analysis, function discovery | ⏳ planned |
+| M3 | Static analysis, function discovery, coverage report | ✅ done |
 | M4 | Rust code generation | ⏳ planned |
 | M5 | Hardware runtime (PPU, IRQ, DMA, BIOS HLE) | ⏳ planned |
 | M6 | Playable: title → intro → first battle, save/load | ⏳ planned |
 | M7 | Audio, input, save states, packaging | ⏳ planned |
 
-M0–M2 are done: every crate exists, `rom-info` and `disasm` work against the real cartridge,
-the ARMv4T decoder is complete (undecodable encodings are reported as `undefined`, never
-guessed), the test suite is green and golden snapshots guard the disassembly text. See
+M0–M3 are done: every crate exists, `rom-info` and `disasm` work against the real
+cartridge, the ARMv4T decoder is complete (undecodable encodings are reported as
+`undefined`, never guessed), `armerald analyze` discovers 4 526 functions and writes
+`symbols.json` plus a coverage report that lists every destination it could not resolve,
+and the test suite is green with golden snapshots guarding the disassembly text. See
 [`docs/ROADMAP.md`](docs/ROADMAP.md).
 
 ## Requirements
@@ -87,12 +89,34 @@ guessed), the test suite is green and golden snapshots guard the disassembly tex
    08000220  e28f0020  add r0, pc, #0x20
    ```
 
+4. Discover the functions and classify the image:
+
+   ```powershell
+   cargo run -p armerald-cli -- analyze "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+   ```
+
+   ```text
+   functions    4 526 (17 ARM, 4 509 Thumb)
+   instructions 156 629
+   coverage     code 336 302 B (2.00 %) · data 48 644 B (0.29 %) · copied 0 B · suspect 22 B · unknown 16 392 248 B
+   unresolved   5 264 destinations
+   symbols      overlay 'symbols.toml' applied
+   wrote        gen/symbols.json
+                gen/coverage.md
+   ```
+
+   `gen/coverage.md` explains every bucket, shows the per-bank distribution and lists every
+   destination the traversal could not resolve; `gen/symbols.json` is the function list
+   that code generation will consume. Most of the 16 MiB cartridge is compressed data, so
+   it stays unclassified instead of being guessed as code.
+
 ### Commands
 
 | Command | Description |
 | --- | --- |
 | `armerald rom-info <rom> [--json]` | Header, SHA-1, entry point, logo check, save media and RTC driver. Exits non-zero when the image is invalid. |
 | `armerald disasm <rom> --mode arm\|thumb --addr <addr> --count <n>` | Disassembles `n` instructions from an absolute address. Thumb addresses with bit 0 set are normalised (interworking). |
+| `armerald analyze <rom> [--out <dir>] [--symbols <file>]` | Recursive descent from the reset, calls, interrupts and pointers; writes `<dir>/symbols.json` and `<dir>/coverage.md` (default `<dir>` is `gen`). `--no-pointer-tables` / `--no-literal-pointers` / `--no-jump-tables` run the conservative variants. |
 | `-v` / `-vv` | Info / debug logging (`RUST_LOG` also works). |
 
 ## Repository layout
