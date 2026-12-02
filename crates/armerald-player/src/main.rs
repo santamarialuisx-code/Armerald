@@ -85,8 +85,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = frame_sender.try_send(owned);
             armerald_rt::FrameControl::Continue
         });
+        let flash_changed = runtime.flash_dirty();
         if let Err(error) = runtime.flush_save() {
             eprintln!("could not write save: {error}");
+        } else if let Some(path) = &save_path {
+            eprintln!(
+                "save {}: {} bytes, flash changed: {}, rtc {}",
+                path.display(),
+                runtime.flash().len(),
+                flash_changed,
+                runtime.rtc_unix()
+            );
         }
         if let Some(path) = &rtc_path {
             if let Err(error) = write_rtc(path, runtime.rtc_unix()) {

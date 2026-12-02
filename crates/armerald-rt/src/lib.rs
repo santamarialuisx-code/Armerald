@@ -183,6 +183,12 @@ impl Runtime {
         self.cpu.bus.load_flash(image)
     }
 
+    /// Whether the game programmed or erased Flash since the last load.
+    #[must_use]
+    pub const fn flash_dirty(&self) -> bool {
+        self.cpu.bus.flash_dirty()
+    }
+
     /// Loads a raw `.sav` from disk.
     ///
     /// # Errors
