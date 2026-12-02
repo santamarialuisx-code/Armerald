@@ -14,6 +14,9 @@ acceptance runs are in `docs/ROADMAP.md`.
 
 ### Added
 
+- **Optional gamepad support.** `armerald-player` polls an Xbox-compatible controller through
+  the Windows XInput API and merges it with the keyboard: left stick or d-pad, A/B, Start/Back
+  and LB/RB. Without a controller the frontend behaves exactly as before.
 - **M6 input API and player.** `KEYINPUT`/`KEYCNT` are modelled (active-low register, IRQ
   enable and AND/OR mode, keypad IRQ 12); `Runtime::set_keypad` and `set_keypad_source` expose
   an active-high keypad, and `armerald-player` presents the framebuffer in a `minifb` window
