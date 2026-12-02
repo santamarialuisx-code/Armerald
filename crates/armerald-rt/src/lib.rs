@@ -8,7 +8,8 @@
 //! M5 adds the display: the PPU renders every visible scanline at its HBlank, the interrupt
 //! controller raises VBlank/HBlank/VCount at the documented moments, DMA channels run on
 //! their start timing, and [`Runtime::run_frames`] drives the recompiled game until a
-//! requested number of frames has been produced. The Flash/RTC state machines are M6 work.
+//! requested number of frames has been produced. M6 adds the keypad, the Flash 1 Mbit save
+//! media, the SII real-time clock on the cartridge GPIO port and raw `.sav` persistence.
 //!
 //! This crate is allowed to contain `unsafe`; it currently contains none. Every future block
 //! must carry a `// SAFETY:` comment, and the safe API on top must stay sound for callers
@@ -32,6 +33,7 @@ mod cpu;
 mod flags;
 mod interpreter;
 mod ppu;
+mod rtc;
 mod stop;
 
 pub use bus::{
@@ -68,12 +70,18 @@ pub struct RuntimeConfig {
     /// Start with an empty save image instead of loading one from disk.
     pub blank_save: bool,
     /// Unix timestamp the emulated real-time clock starts at.
+    ///
+    /// The clock advances with emulated CPU cycles, so a given seed and input sequence always
+    /// produce the same frames.
     pub rtc_seed_unix: i64,
     /// Abort on the first instruction that reaches the interpreter fallback.
     ///
     /// Useful while closing coverage gaps: a hole becomes a loud failure instead of a
     /// silent slow path.
     pub trap_on_interpreter_fallback: bool,
+    /// Raw 128 KiB Flash image to load at boot when [`RuntimeConfig::blank_save`] is false,
+    /// and the default destination for [`Runtime::flush_save`].
+    pub save_path: Option<std::path::PathBuf>,
 }
 
 impl Default for RuntimeConfig {
@@ -82,6 +90,7 @@ impl Default for RuntimeConfig {
             blank_save: true,
             rtc_seed_unix: 0,
             trap_on_interpreter_fallback: false,
+            save_path: None,
         }
     }
 }
@@ -103,10 +112,24 @@ impl Runtime {
     pub fn boot(rom: Vec<u8>, config: RuntimeConfig) -> Self {
         tracing::debug!(?config, "runtime created");
         let mut cpu = Cpu::new(rom);
+        cpu.bus.set_rtc_unix(config.rtc_seed_unix);
         if !config.blank_save {
-            // The Flash contents are supplied by the save layer once it lands (M6); an
-            // all-0xFF image is what an erased cartridge reads as.
-            tracing::debug!("non-blank save requested before the save layer exists");
+            if let Some(path) = &config.save_path {
+                match std::fs::read(path)
+                    .map_err(|error| error.to_string())
+                    .and_then(|image| {
+                        cpu.bus
+                            .load_flash(&image)
+                            .map_err(|error| error.to_string())
+                    }) {
+                    Ok(()) => tracing::debug!(path = %path.display(), "save image loaded"),
+                    Err(error) => {
+                        tracing::warn!(path = %path.display(), %error, "could not load save image")
+                    }
+                }
+            } else {
+                tracing::debug!("blank_save is false but no save_path was configured");
+            }
         }
         cpu.pc = 0;
         Self { config, cpu }
@@ -143,6 +166,66 @@ impl Runtime {
     #[must_use]
     pub const fn pressed_keys(&self) -> u16 {
         self.cpu.pressed_keys()
+    }
+
+    /// The 128 KiB Flash save image, both 64 KiB banks concatenated.
+    #[must_use]
+    pub fn flash(&self) -> &[u8] {
+        self.cpu.bus.flash()
+    }
+
+    /// Loads a Flash save image: 128 KiB (both banks) or 64 KiB (mirrored into both).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::ErrorKind::InvalidData`] for any other length.
+    pub fn load_flash(&mut self, image: &[u8]) -> std::io::Result<()> {
+        self.cpu.bus.load_flash(image)
+    }
+
+    /// Loads a raw `.sav` from disk.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O errors and rejects images that are not 64 or 128 KiB.
+    pub fn load_save_from_path(
+        &mut self,
+        path: impl AsRef<std::path::Path>,
+    ) -> std::io::Result<()> {
+        let image = std::fs::read(path)?;
+        self.load_flash(&image)
+    }
+
+    /// Writes the Flash image as a raw, emulator-compatible 128 KiB `.sav`.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O errors.
+    pub fn save_to_path(&self, path: impl AsRef<std::path::Path>) -> std::io::Result<()> {
+        std::fs::write(path, self.flash())
+    }
+
+    /// Writes the Flash image to the configured [`RuntimeConfig::save_path`], if any.
+    ///
+    /// # Errors
+    ///
+    /// Propagates I/O errors.
+    pub fn flush_save(&self) -> std::io::Result<()> {
+        match &self.config.save_path {
+            Some(path) => self.save_to_path(path),
+            None => Ok(()),
+        }
+    }
+
+    /// Current emulated RTC time as a Unix timestamp.
+    #[must_use]
+    pub fn rtc_unix(&self) -> i64 {
+        self.cpu.bus.rtc_unix()
+    }
+
+    /// Replaces the emulated RTC time base with a Unix timestamp.
+    pub fn set_rtc_unix(&mut self, unix: i64) {
+        self.cpu.bus.set_rtc_unix(unix);
     }
 
     /// Runs the recompiled game from its entry point until it stops.
@@ -298,11 +381,55 @@ mod tests {
                 blank_save: false,
                 rtc_seed_unix: 1_767_225_600,
                 trap_on_interpreter_fallback: true,
+                save_path: None,
             },
         );
         assert!(!runtime.config().blank_save);
         assert_eq!(runtime.config().rtc_seed_unix, 1_767_225_600);
         assert!(runtime.config().trap_on_interpreter_fallback);
+    }
+
+    #[test]
+    fn save_images_round_trip_through_a_raw_sav() {
+        let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-saves");
+        std::fs::create_dir_all(&directory).expect("create test save directory");
+        let path = directory.join(format!(
+            "armerald-save-{}-{}.sav",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock after the epoch")
+                .as_nanos()
+        ));
+        let mut first = runtime();
+        first
+            .load_flash(&[0x5A; 64 * 1024])
+            .expect("64 KiB image is mirrored");
+        first.save_to_path(&path).expect("write save");
+        assert_eq!(
+            std::fs::metadata(&path).expect("save exists").len(),
+            128 * 1024
+        );
+
+        let mut loaded = runtime();
+        loaded.load_save_from_path(&path).expect("load save");
+        assert_eq!(loaded.flash(), first.flash());
+
+        let booted = Runtime::boot(
+            vec![0u8; 0x10000],
+            RuntimeConfig {
+                blank_save: false,
+                rtc_seed_unix: 0,
+                trap_on_interpreter_fallback: false,
+                save_path: Some(path.clone()),
+            },
+        );
+        assert_eq!(booted.flash()[0], 0x5A);
+        std::fs::remove_file(path).expect("remove save");
     }
 
     #[test]

@@ -44,10 +44,14 @@ player is available:
 
 ```powershell
 cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+# optional explicit save path:
+cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba" "save/emerald.sav"
 ```
 
 Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L, S = R.
-Flash save/load and the SII clock are the next M6 items.
+The player reads and writes a raw 128 KiB `.sav` next to the ROM (or a second argument path)
+and keeps the emulated clock in a `.rtc` sidecar. Flash 1 Mbit, the SII RTC and the portable
+save file are implemented; the ten-minute save/reload acceptance is the remaining M6 step.
 
 ## Requirements
 

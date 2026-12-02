@@ -16,6 +16,7 @@ answers a different question.
 | First-frame acceptance (M5) | Does the PPU render the cartridge's first real frame, deterministically? | `crates/emerald-gen/tests/m5_frame.rs` |
 | Continuous execution (M6) | Does the game keep running after boot without an interpreter fault? | `crates/emerald-gen/tests/m6_continuous.rs` |
 | Scripted input (M6) | Does a key press move the game past the boot screen? | `crates/emerald-gen/tests/m6_input.rs` |
+| Save media and RTC (M6) | Does a configured save boot, advance the clock and reload byte-for-byte? | `crates/emerald-gen/tests/m6_save_rtc.rs` |
 | Public test ROMs | Does the decoder survive *other people's* code? | `crates/armerald-arm/tests/real_images.rs`, `test-roms/` |
 | Differential runs (M6+) | Does the emulated machine match a reference emulator? | planned |
 | Determinism | Same input, same frame hash? | `crates/emerald-gen/tests/m5_frame.rs` (two independent runs) |
@@ -153,19 +154,26 @@ The M6 runs are:
 ```powershell
 cargo test -p emerald-gen --test m6_continuous -- --nocapture
 cargo test -p emerald-gen --test m6_input -- --nocapture
+cargo test -p emerald-gen --test m6_save_rtc -- --nocapture
 # ten thousand frames, about 2.8 emulated minutes:
 cargo test -p emerald-gen --test m6_continuous -- --ignored --nocapture
 ```
 
-`m6_input` boots the real image, streams 200 idle frames, holds Start for 8 frames and then
-streams 180 more. It asserts that all chunks complete, that the frame hash changes and that
-the title/intro screen has at least 20 distinct colours. Measured: 200 idle frames end with
-hash `6cae9b49133af425` / 19 colours, the Start chunk with `c7ed5155a6fa0060` / 22 colours and
-the final chunk with `42f12aa7ebf29cb0` / 30 colours.
+`m6_save_rtc` boots the real image with a configured 128 KiB save, runs 200 frames (about
+28 s), asserts that the emulated SII clock moved forward, flushes the Flash image and loads
+it into a fresh runtime byte-for-byte. Unit tests in `armerald-rt` additionally bit-bang every
+RTC command through the GPIO registers and exercise the Flash read-ID/bank/program/erase
+state machine.
+
+The player's persistence path is smoke-tested headlessly with
+`ARMERALD_EXIT_AFTER_FRAMES=5`: it writes a 131 072-byte `.sav` and an 8-byte `.rtc` sidecar,
+and a second run loads the same image without changing it.
 
 For manual review, `cargo run -p armerald-player -- "<dump>.gba"` opens a 3× window and maps
 arrows to the d-pad, Z/X to A/B, Enter to Start, Backspace to Select and A/S to L/R. The
 player runs the game on a worker thread; the window never steps the runtime frame by frame.
+It loads/writes the raw `.sav` next to the ROM (or a second argument) and keeps the RTC seed
+in a `.rtc` sidecar.
 
 `crates/armerald-rt` also carries PPU unit tests over synthetic buffers: forced blank, text
 and affine backgrounds, bitmap modes 3/5 (including the backdrop outside the bitmap), OBJ

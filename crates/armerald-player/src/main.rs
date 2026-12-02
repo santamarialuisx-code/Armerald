@@ -6,17 +6,21 @@
 //! cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba"
 //! ```
 //!
-//! Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L, S = R.
+//! A second argument selects the save file; by default the image's `.sav` next to the ROM is
+//! used. The RTC seed is stored in a `.rtc` sidecar next to it, so save/reload sessions keep
+//! the clock. Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L,
+//! S = R.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::thread;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use armerald_rt::{
     KEY_A, KEY_B, KEY_DOWN, KEY_L, KEY_LEFT, KEY_R, KEY_RIGHT, KEY_SELECT, KEY_START, KEY_UP,
-    OwnedFrame, Runtime, RuntimeConfig, SCREEN_HEIGHT, SCREEN_WIDTH,
+    OwnedFrame, Runtime, RuntimeConfig, SCREEN_HEIGHT, SCREEN_WIDTH, Stop,
 };
 use emerald_gen::{entry, load_cartridge_from};
 use minifb::{Key, Window, WindowOptions};
@@ -26,19 +30,52 @@ const WINDOW_WIDTH: usize = SCREEN_WIDTH * 3;
 const WINDOW_HEIGHT: usize = SCREEN_HEIGHT * 3;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let path = std::env::args().nth(1).map(PathBuf::from);
-    let rom = load_cartridge_from(path)?
+    let mut args = std::env::args().skip(1);
+    let rom_path = args.next().map(PathBuf::from);
+    let save_path = args
+        .next()
+        .map(PathBuf::from)
+        .or_else(|| rom_path.as_ref().map(|path| path.with_extension("sav")));
+    let rtc_path = save_path.as_ref().map(|path| path.with_extension("rtc"));
+    let rtc_seed = rtc_path
+        .as_ref()
+        .and_then(|path| read_rtc(path))
+        .unwrap_or_else(now_unix);
+    let save_exists = save_path.as_ref().is_some_and(|path| path.exists());
+    let config = RuntimeConfig {
+        blank_save: !save_exists,
+        rtc_seed_unix: rtc_seed,
+        save_path: save_path.clone(),
+        ..RuntimeConfig::default()
+    };
+
+    let rom = load_cartridge_from(rom_path)?
         .ok_or("no cartridge: pass the image path as the first argument or set ARMERALD_ROM")?;
     let rom = rom.bytes().to_vec();
     let input = Arc::new(AtomicU16::new(0));
+    let running = Arc::new(AtomicBool::new(true));
     let worker_input = Arc::clone(&input);
+    let worker_running = Arc::clone(&running);
     let (frame_sender, frame_receiver) = mpsc::sync_channel::<OwnedFrame>(1);
     let (error_sender, error_receiver) = mpsc::channel::<String>();
+    let (done_sender, done_receiver) = mpsc::channel::<()>();
 
-    thread::spawn(move || {
-        let mut runtime = Runtime::boot(rom, RuntimeConfig::default());
+    let worker = thread::spawn(move || {
+        let mut runtime = Runtime::boot(rom, config);
         runtime.set_keypad_source(worker_input);
+        let exit_after = std::env::var("ARMERALD_EXIT_AFTER_FRAMES")
+            .ok()
+            .and_then(|value| value.parse::<u64>().ok())
+            .filter(|frames| *frames > 0);
+        let mut observed = 0u64;
+        let observer_running = Arc::clone(&worker_running);
         let result = runtime.run_with(entry, move |frame| {
+            if !observer_running.load(Ordering::Relaxed)
+                || exit_after.is_some_and(|limit| observed >= limit)
+            {
+                return armerald_rt::FrameControl::Stop;
+            }
+            observed += 1;
             let owned = OwnedFrame {
                 index: frame.index,
                 width: frame.width,
@@ -48,9 +85,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let _ = frame_sender.try_send(owned);
             armerald_rt::FrameControl::Continue
         });
-        if let Err(stop) = result {
-            let _ = error_sender.send(stop.to_string());
+        if let Err(error) = runtime.flush_save() {
+            eprintln!("could not write save: {error}");
         }
+        if let Some(path) = &rtc_path {
+            if let Err(error) = write_rtc(path, runtime.rtc_unix()) {
+                eprintln!("could not write RTC sidecar: {error}");
+            }
+        }
+        if let Err(stop) = result {
+            if !matches!(stop, Stop::Frame { .. }) {
+                let _ = error_sender.send(stop.to_string());
+            }
+        }
+        let _ = done_sender.send(());
     });
 
     let mut window = Window::new(
@@ -66,6 +114,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
+        if done_receiver.try_recv().is_ok() {
+            break;
+        }
         let mut keys = 0u16;
         if window.is_key_down(Key::Up) {
             keys |= KEY_UP;
@@ -109,9 +160,40 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Ok(error) = error_receiver.try_recv() {
             eprintln!("the game stopped: {error}");
+            running.store(false, Ordering::Relaxed);
             break;
         }
         window.update_with_buffer(&buffer, SCREEN_WIDTH, SCREEN_HEIGHT)?;
     }
+
+    running.store(false, Ordering::Relaxed);
+    worker.join().expect("the emulator worker panicked");
     Ok(())
+}
+
+/// Reads the 8-byte little-endian Unix timestamp stored next to a save.
+///
+/// The cartridge RTC keeps running on its battery while the console is off, so the sidecar
+/// records the timestamp at the last exit and the time elapsed since the file was written is
+/// added back on load.
+fn read_rtc(path: &Path) -> Option<i64> {
+    let bytes = std::fs::read(path).ok()?;
+    let bytes: [u8; 8] = bytes.try_into().ok()?;
+    let saved = i64::from_le_bytes(bytes);
+    let modified = std::fs::metadata(path).ok()?.modified().ok()?;
+    let elapsed = SystemTime::now().duration_since(modified).ok()?.as_secs();
+    Some(saved.saturating_add(elapsed as i64))
+}
+
+/// Writes the current emulated RTC time as an 8-byte little-endian sidecar.
+fn write_rtc(path: &Path, unix: i64) -> std::io::Result<()> {
+    std::fs::write(path, unix.to_le_bytes())
+}
+
+/// Current wall-clock time, used to seed the RTC on a fresh playthrough.
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs() as i64)
+        .unwrap_or(0)
 }
