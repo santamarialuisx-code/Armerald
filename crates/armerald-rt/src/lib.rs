@@ -27,6 +27,9 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+
 mod bios;
 mod bus;
 mod cpu;
@@ -187,6 +190,15 @@ impl Runtime {
     #[must_use]
     pub const fn flash_dirty(&self) -> bool {
         self.cpu.bus.flash_dirty()
+    }
+
+    /// Shared counter that advances on every Flash program or erase.
+    ///
+    /// A frontend that is about to persist the image can poll this counter and wait until it
+    /// has been quiet for a while, so an in-game save is not cut in half.
+    #[must_use]
+    pub fn flash_write_watch(&self) -> Arc<AtomicU64> {
+        self.cpu.bus.flash_write_watch()
     }
 
     /// Loads a raw `.sav` from disk.
