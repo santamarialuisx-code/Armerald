@@ -55,7 +55,15 @@ environment cannot create them. Visual Studio 2022 Build Tools are required on W
 
 ## Status
 
-- `armerald-gfx` crate, `FrameState` and `Renderer` trait: **started**.
+- `armerald-gfx` crate, `FrameState` and `Renderer` trait: **done**.
 - `DisplayFrame` capture attached to `Frame`: **done**.
-- wgpu adapter probe and toolchain: **done**.
-- Tile/sprite scene extraction and the first GPU frame: **next**.
+- wgpu adapter probe, device and pipeline: **done**.
+- First GPU frame: **done** — a full-screen WGSL shader reconstructs text/affine BG layers,
+  sprites, priority and the backdrop from raw VRAM/OAM/palette.
+- Title parity harness: **started**. The first measured title frame differs from the software
+  PPU in 12 580 of 38 400 pixels (32.76 %); the Pokémon logo and the EDICIÓN ESMERALDA text
+  are reconstructed, while clouds/blending and some sprite placement still differ.
+- Remaining for pixel parity: layer/priority edge cases, cloud palette or blend behavior,
+  affine-sprite coverage, windows and mosaic. Frames with those unsupported features return
+  `Ok(None)` and must keep using the software PPU.
+

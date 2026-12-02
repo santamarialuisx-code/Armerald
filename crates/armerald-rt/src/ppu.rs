@@ -82,6 +82,8 @@ pub struct DisplayFrame<'a> {
     pub winin: u16,
     /// `WINOUT`.
     pub winout: u16,
+    /// Raw I/O register bytes (`0x04000000..`), for backends that decode registers themselves.
+    pub io: &'a [u8],
     /// Palette RAM, two bytes per entry.
     pub palette: &'a [u8],
     /// VRAM, including the object character area.

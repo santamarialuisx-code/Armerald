@@ -309,6 +309,7 @@ impl Bus {
             window_ranges: [read(0x40), read(0x42), read(0x44), read(0x46)],
             winin: read(0x48),
             winout: read(0x4A),
+            io: &self.io,
             palette: &self.palette,
             vram: &self.vram,
             oam: &self.oam,

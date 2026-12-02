@@ -35,6 +35,8 @@ pub struct FrameState {
     pub vram: Vec<u8>,
     /// OAM snapshot (1 KiB).
     pub oam: Vec<u8>,
+    /// Raw I/O registers for backends that decode the display themselves.
+    pub io: Vec<u8>,
     /// Software PPU result for this frame, used as the parity reference until the native
     /// backend covers every effect.
     pub reference: Vec<Color>,
@@ -72,6 +74,7 @@ impl FrameState {
             palette,
             vram: display.vram.to_vec(),
             oam: display.oam.to_vec(),
+            io: display.io.to_vec(),
             reference: display.reference.to_vec(),
             _reserved: (),
         }
@@ -103,14 +106,19 @@ pub struct EffectState {
     pub winout: u16,
 }
 
-/// Result of a native backend frame.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Present {
-    /// The backend drew and presented this frame.
-    Presented,
-    /// The frame needs a feature the native backend does not implement yet; use the software
-    /// PPU for it. The caller decides whether to fall back for the whole frame.
-    Unsupported,
+mod wgpu_backend;
+
+pub use wgpu_backend::WgpuRenderer;
+
+/// One native frame, packed as `0x00RRGGBB` words for the frontend.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FrameImage {
+    /// Width in pixels (normally [`NATIVE_WIDTH`]).
+    pub width: u32,
+    /// Height in pixels (normally [`NATIVE_HEIGHT`]).
+    pub height: u32,
+    /// One pixel per element.
+    pub pixels: Vec<u32>,
 }
 
 /// A native renderer backend.
@@ -120,12 +128,14 @@ pub trait Renderer {
 
     /// Draws one frame at the native 240x160 resolution.
     ///
+    /// Returns `Ok(None)` when the frame uses a feature the backend does not model yet; the
+    /// caller then uses the software PPU for that frame. A returned image is already in
+    /// `0x00RRGGBB` form and can be presented directly.
+    ///
     /// # Errors
     ///
-    /// Returns a string when the backend cannot initialise or submit the frame. A backend may
-    /// return [`Present::Unsupported`] instead when the frame is valid but uses a feature it
-    /// does not model yet.
-    fn draw(&mut self, frame: &FrameState) -> Result<Present, String>;
+    /// Returns a string when the backend cannot initialise or submit the frame.
+    fn draw(&mut self, frame: &FrameState) -> Result<Option<FrameImage>, String>;
 }
 
 /// Convenience guard used by the frontend to decide whether to retain the software fallback.
@@ -177,6 +187,7 @@ mod tests {
             window_ranges: [1, 2, 3, 4],
             winin: 5,
             winout: 6,
+            io: &[0x41, 0x17],
             palette: &palette,
             vram: &vram,
             oam: &oam,
