@@ -179,6 +179,13 @@ reproducible and cacheable.
   native Rust: decompression (LZ77/RL/Huffman), unfilters, BitUnPack,
   CpuSet/CpuFastSet, division, square root, arctangent and the affine helpers. Halt, Stop,
   IntrWait and VBlankIntrWait park the CPU and resume through the game's own handler.
+* **Save media and RTC.** Flash 1 Mbit (`0x0E000000`) models the `FLASH1M_V103` command set,
+  two 64 KiB banks selected with `0xB0`, byte programming, 4 KiB sector/chip erase and read-ID.
+  `Bus::flash`/`load_flash` expose the raw 128 KiB image; `Runtime::save_to_path` writes an
+  emulator-compatible `.sav`. The SII S-3511A clock sits on the cartridge GPIO port at
+  `0x080000C4` (not `0x040000C4`, which is DMA1's count), with `CS`/`SCK`/`SIO` edge detection,
+  command bytes MSB-first, data LSB-first and BCD date/time. It advances with emulated cycles
+  from the configured seed, never with the host clock, so frame hashes stay deterministic.
 * **Frames.** `Runtime::run_with` installs an observer that receives a `Frame` at the VBlank
   boundary (the framebuffer is complete and frozen there); `Runtime::run_frames` collects
   owned frames with a stable hash. Rendering is single-threaded, so the same input and image

@@ -22,6 +22,15 @@ acceptance runs are in `docs/ROADMAP.md`.
 - **M6 input acceptance** (`crates/emerald-gen/tests/m6_input.rs`): 200 idle frames, an
   8-frame Start press and 180 more frames, all fault-free; the frame hash changes and the
   title/intro screen grows from 19 to 30 colours.
+- **M6 Flash save media and SII RTC.** Flash 1 Mbit implements read-ID, bank select, byte
+  program, 4 KiB sector erase and chip erase, tracks a dirty flag, and loads/stores raw
+  128 KiB `.sav` images (64 KiB images are mirrored into both banks). The SII S-3511A clock is
+  modelled as a three-wire GPIO device at `0x080000C4`, with command/data bit order, BCD
+  date/time, status and deterministic advancement from emulated cycles.
+- **M6 save/RTC integration** (`crates/emerald-gen/tests/m6_save_rtc.rs`): boots with a
+  configured save, runs 200 frames, checks the RTC advanced, flushes and reloads the image.
+- **Player saves.** `armerald-player` loads/writes the raw `.sav` (default next to the ROM, or
+  a second argument) and writes an 8-byte `.rtc` sidecar on exit.
 - **M6 continuous-run regression** (`crates/emerald-gen/tests/m6_continuous.rs`): boots the
   cartridge and streams 600 frames by default (130 s in a debug build, last hash
   `7fc65d7ed479e813`, 22 colours), with a `--ignored` ten-thousand-frame stress run (1 983 s,

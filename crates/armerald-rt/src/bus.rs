@@ -17,6 +17,7 @@
 use armerald_hw::Region;
 
 use crate::ppu::{CYCLES_PER_LINE, Color, HBLANK_START_CYCLE, LINES_PER_FRAME, Ppu, VISIBLE_LINES};
+use crate::rtc::SiiRtc;
 
 /// Size of the 1 Mbit Flash save media.
 const FLASH_SIZE: usize = 128 * 1024;
@@ -102,12 +103,19 @@ pub struct Bus {
     flash: Vec<u8>,
     flash_bank: usize,
     flash_command: FlashCommand,
+    flash_dirty: bool,
     /// `IF`: interrupt request flags (write one to acknowledge).
     interrupt_flags: u16,
     /// Keypad state; all bits set means "nothing pressed".
     keyinput: u16,
-    /// GPIO port bits (RTC bit-banging writes here).
-    gpio: u16,
+    /// Cartridge GPIO data latch (`0x080000C4`).
+    gpio_data: u16,
+    /// Cartridge GPIO direction (`0x080000C6`): 1 = output.
+    gpio_direction: u16,
+    /// Cartridge GPIO control (`0x080000C8`): bit 0 enables the port.
+    gpio_control: u16,
+    /// SII real-time clock behind the GPIO port.
+    rtc: SiiRtc,
     /// CPU cycles executed since reset.
     cycles: u64,
     /// Scanlines elapsed since reset, including the vertical blank.
@@ -147,9 +155,13 @@ impl Bus {
             flash: vec![0xFF; FLASH_SIZE],
             flash_bank: 0,
             flash_command: FlashCommand::Idle,
+            flash_dirty: false,
             interrupt_flags: 0,
             keyinput: 0x03FF,
-            gpio: 0,
+            gpio_data: 0,
+            gpio_direction: 0,
+            gpio_control: 0,
+            rtc: SiiRtc::new(0),
             cycles: 0,
             absolute_line: 0,
             line: 0,
@@ -168,6 +180,59 @@ impl Bus {
     #[must_use]
     pub fn rom(&self) -> &[u8] {
         &self.rom
+    }
+
+    /// The 128 KiB Flash save image, banks concatenated.
+    #[must_use]
+    pub fn flash(&self) -> &[u8] {
+        &self.flash
+    }
+
+    /// Loads a Flash image: 128 KiB (both banks) or 64 KiB (mirrored into both banks).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::io::ErrorKind::InvalidData`] for any other length.
+    pub fn load_flash(&mut self, image: &[u8]) -> Result<(), std::io::Error> {
+        match image.len() {
+            FLASH_SIZE => self.flash.copy_from_slice(image),
+            FLASH_BANK_SIZE => {
+                self.flash[..FLASH_BANK_SIZE].copy_from_slice(image);
+                self.flash[FLASH_BANK_SIZE..].copy_from_slice(image);
+            }
+            len => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("save image is {len} bytes; expected 64 KiB or 128 KiB"),
+                ));
+            }
+        }
+        self.flash_bank = 0;
+        self.flash_command = FlashCommand::Idle;
+        self.flash_dirty = false;
+        Ok(())
+    }
+
+    /// Whether a Flash program or erase operation changed the image since the last load.
+    #[must_use]
+    pub const fn flash_dirty(&self) -> bool {
+        self.flash_dirty
+    }
+
+    /// Clears the dirty flag, for callers that just persisted the image.
+    pub const fn clear_flash_dirty(&mut self) {
+        self.flash_dirty = false;
+    }
+
+    /// Replaces the RTC time base with a Unix timestamp at the current emulated cycle.
+    pub fn set_rtc_unix(&mut self, unix: i64) {
+        self.rtc.set_unix(unix, self.cycles);
+    }
+
+    /// The current emulated RTC time as a Unix timestamp.
+    #[must_use]
+    pub fn rtc_unix(&self) -> i64 {
+        self.rtc.unix(self.cycles)
     }
 
     /// The current framebuffer, one BGR555 colour per pixel, top-left first.
@@ -607,7 +672,85 @@ impl Bus {
         per_unit * units
     }
 
+    /// The cartridge GPIO data register with the RTC's `SIO` line folded in.
+    fn gpio_data_value(&self) -> u16 {
+        let mut value = self.gpio_data;
+        if self.gpio_direction & 0x02 == 0 {
+            value = (value & !0x02) | (u16::from(self.rtc.sio()) << 1);
+        }
+        value
+    }
+
+    fn read_gpio16(&self, address: u32) -> Option<u16> {
+        match address.checked_sub(0x0800_00C4)? {
+            0 if self.gpio_control & 1 != 0 => Some(self.gpio_data_value()),
+            2 if self.gpio_control & 1 != 0 => Some(self.gpio_direction),
+            4 => Some(self.gpio_control),
+            _ => None,
+        }
+    }
+
+    fn read_gpio8(&self, address: u32) -> Option<u8> {
+        let offset = address.checked_sub(0x0800_00C4)?;
+        if offset >= 6 {
+            return None;
+        }
+        let aligned = address & !1;
+        let value = self.read_gpio16(aligned)?;
+        Some(if address & 1 == 0 {
+            value as u8
+        } else {
+            (value >> 8) as u8
+        })
+    }
+
+    fn write_gpio8(&mut self, address: u32, value: u8) -> bool {
+        let Some(offset) = address.checked_sub(0x0800_00C4) else {
+            return false;
+        };
+        if offset >= 6 {
+            return false;
+        }
+        let aligned = address & !1;
+        let mut word = self.read_gpio16(aligned).unwrap_or(0);
+        if address & 1 == 0 {
+            word = (word & 0xFF00) | u16::from(value);
+        } else {
+            word = (word & 0x00FF) | (u16::from(value) << 8);
+        }
+        self.write_gpio16(aligned, word)
+    }
+
+    fn write_gpio16(&mut self, address: u32, value: u16) -> bool {
+        let Some(offset) = address.checked_sub(0x0800_00C4) else {
+            return false;
+        };
+        match offset {
+            0 => {
+                if self.gpio_control & 1 != 0 {
+                    self.gpio_data = value;
+                    self.rtc.write_gpio(value, self.cycles);
+                }
+                true
+            }
+            2 => {
+                if self.gpio_control & 1 != 0 {
+                    self.gpio_direction = value;
+                }
+                true
+            }
+            4 => {
+                self.gpio_control = value;
+                true
+            }
+            _ => false,
+        }
+    }
+
     fn read8_raw(&mut self, address: u32) -> u8 {
+        if let Some(value) = self.read_gpio8(address) {
+            return value;
+        }
         // Internal work RAM mirrors across its whole 16 MiB window, not only the region
         // declared in the memory map; real code relies on that.
         if (0x0200_0000..0x0300_0000).contains(&address) {
@@ -634,6 +777,9 @@ impl Bus {
     }
 
     fn read16_raw(&mut self, address: u32) -> u16 {
+        if let Some(value) = self.read_gpio16(address) {
+            return value;
+        }
         if matches!(Region::of(address), Some(Region::Io)) {
             return self.read_io16(address - 0x0400_0000);
         }
@@ -650,6 +796,14 @@ impl Bus {
     }
 
     fn read32_raw(&mut self, address: u32) -> u32 {
+        if address & 1 == 0 {
+            if let (Some(low), Some(high)) = (
+                self.read_gpio16(address),
+                self.read_gpio16(address.wrapping_add(2)),
+            ) {
+                return u32::from(low) | (u32::from(high) << 16);
+            }
+        }
         if matches!(Region::of(address), Some(Region::Io)) && address & 3 == 0 {
             let low = u32::from(self.read_io16(address - 0x0400_0000));
             let high = u32::from(self.read_io16(address - 0x0400_0000 + 2));
@@ -669,6 +823,9 @@ impl Bus {
     }
 
     fn write8_raw(&mut self, address: u32, value: u8) {
+        if self.write_gpio8(address, value) {
+            return;
+        }
         if (0x0200_0000..0x0300_0000).contains(&address) {
             self.ewram[(address & 0x3_FFFF) as usize] = value;
             return;
@@ -706,6 +863,9 @@ impl Bus {
     }
 
     fn write16_raw(&mut self, address: u32, value: u16) {
+        if self.write_gpio16(address, value) {
+            return;
+        }
         if matches!(Region::of(address), Some(Region::Io)) {
             self.write_io16(address - 0x0400_0000, value);
             return;
@@ -717,6 +877,10 @@ impl Bus {
     }
 
     fn write32_raw(&mut self, address: u32, value: u32) {
+        if address & 1 == 0 && self.write_gpio16(address, value as u16) {
+            self.write_gpio16(address.wrapping_add(2), (value >> 16) as u16);
+            return;
+        }
         if matches!(Region::of(address), Some(Region::Io)) {
             // ARMv4 word stores ignore the low address bits; align before splitting so an
             // unaligned store cannot land on an odd (and therefore different) register.
@@ -767,8 +931,6 @@ impl Bus {
             0x0130 => self.keyinput,
             // IF.
             0x0202 => self.interrupt_flags,
-            // GPIO data: bits the CPU drove are read back.
-            0x00C4 => self.gpio,
             // BG2X/BG2Y and BG3X/BG3Y internal reference points.
             0x0028 => self.ppu.read_affine_reference(0, 0, false),
             0x002A => self.ppu.read_affine_reference(0, 0, true),
@@ -826,6 +988,7 @@ impl Bus {
                 let index = self.flash_bank * FLASH_BANK_SIZE + (offset & (FLASH_BANK_SIZE - 1));
                 // Programming can only clear bits in NOR flash.
                 self.flash[index] &= value;
+                self.flash_dirty = true;
                 self.flash_command = FlashCommand::Idle;
             }
             FlashCommand::Erase => {
@@ -838,6 +1001,7 @@ impl Bus {
                 } else if value == 0x10 {
                     self.flash.fill(0xFF);
                 }
+                self.flash_dirty = true;
                 self.flash_command = FlashCommand::Idle;
             }
             FlashCommand::Unlock1 => {
@@ -897,9 +1061,6 @@ impl Bus {
             }
             // Writing one to an IF bit acknowledges it.
             0x0202 => self.interrupt_flags &= !value,
-            // GPIO data: only the bits marked as outputs are driven; keep it simple and
-            // read back exactly what was written.
-            0x00C4 => self.gpio = value,
             // BG2/BG3 affine reference points.
             0x0028 => self.ppu.write_affine_reference(0, 0, false, value),
             0x002A => self.ppu.write_affine_reference(0, 0, true, value),
@@ -1332,5 +1493,135 @@ mod tests {
         bus.advance(1232 + 1006);
         let frame = bus.framebuffer();
         assert_eq!(frame[0], 0x001F);
+    }
+
+    const GPIO_DATA: u32 = 0x0800_00C4;
+    const GPIO_DIR: u32 = 0x0800_00C6;
+    const GPIO_CNT: u32 = 0x0800_00C8;
+
+    fn rtc_start(bus: &mut Bus) {
+        bus.write16(GPIO_CNT, 1);
+        bus.write16(GPIO_DIR, 0x0007);
+        bus.write16(GPIO_DATA, 0x0001);
+        bus.write16(GPIO_DATA, 0x0005);
+    }
+
+    fn rtc_command(bus: &mut Bus, command: u8) {
+        rtc_start(bus);
+        for bit in (0..8).rev() {
+            let sio = (command >> bit) & 1;
+            bus.write16(GPIO_DATA, u16::from(sio) << 1 | 0x0004);
+            bus.write16(GPIO_DATA, u16::from(sio) << 1 | 0x0005);
+        }
+    }
+
+    fn rtc_write_byte(bus: &mut Bus, value: u8) {
+        for bit in 0..8 {
+            let sio = (value >> bit) & 1;
+            bus.write16(GPIO_DATA, u16::from(sio) << 1 | 0x0004);
+            bus.write16(GPIO_DATA, u16::from(sio) << 1 | 0x0005);
+        }
+    }
+
+    fn rtc_read_byte(bus: &mut Bus) -> u8 {
+        bus.write16(GPIO_DIR, 0x0005); // SCK/CS out, SIO in.
+        let mut value = 0u8;
+        for bit in 0..8 {
+            bus.write16(GPIO_DATA, 0x0004);
+            bus.write16(GPIO_DATA, 0x0005);
+            let sio = ((bus.read16(GPIO_DATA) >> 1) & 1) as u8;
+            value |= sio << bit;
+        }
+        value
+    }
+
+    #[test]
+    fn gpio_rtc_reads_status_and_bcd_datetime() {
+        let mut bus = bus();
+        bus.set_rtc_unix(946_684_800); // 2000-01-01T00:00:00Z, a Saturday.
+        rtc_command(&mut bus, 0x63);
+        assert_eq!(rtc_read_byte(&mut bus), 0x40);
+
+        rtc_command(&mut bus, 0x65);
+        let mut datetime = [0u8; 7];
+        for byte in &mut datetime {
+            *byte = rtc_read_byte(&mut bus);
+        }
+        assert_eq!(datetime, [0x00, 0x01, 0x01, 0x06, 0x00, 0x00, 0x00]);
+    }
+
+    #[test]
+    fn gpio_rtc_writes_datetime_and_time() {
+        let mut bus = bus();
+        rtc_command(&mut bus, 0x64);
+        for byte in [0x26, 0x12, 0x02, 0x03, 0x03, 0x04, 0x05] {
+            rtc_write_byte(&mut bus, byte);
+        }
+        assert_eq!(bus.rtc_unix(), 1_796_180_645); // 2026-12-02T03:04:05Z.
+
+        rtc_command(&mut bus, 0x66);
+        for byte in [0x04, 0x05, 0x06] {
+            rtc_write_byte(&mut bus, byte);
+        }
+        rtc_command(&mut bus, 0x67);
+        assert_eq!(rtc_read_byte(&mut bus), 0x04);
+        assert_eq!(rtc_read_byte(&mut bus), 0x05);
+        assert_eq!(rtc_read_byte(&mut bus), 0x06);
+    }
+
+    #[test]
+    fn dma1_count_is_not_the_cartridge_gpio_register() {
+        let mut bus = bus();
+        bus.write16(0x0400_00C4, 0x1234);
+        assert_eq!(bus.read16(0x0400_00C4), 0x1234);
+        bus.write16(GPIO_CNT, 1);
+        bus.write16(GPIO_DATA, 0x0005);
+        assert_eq!(bus.read16(GPIO_DATA), 0x0005);
+    }
+
+    fn flash_unlock(bus: &mut Bus) {
+        bus.write8(0x0E00_5555, 0xAA);
+        bus.write8(0x0E00_2AAA, 0x55);
+    }
+
+    #[test]
+    fn flash_reports_its_identifier_and_bank_switches() {
+        let mut bus = bus();
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0x90);
+        assert_eq!(bus.read8(0x0E00_0000), 0x62);
+        assert_eq!(bus.read8(0x0E00_0001), 0x13);
+        bus.write8(0x0E00_0000, 0xF0);
+
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0xB0);
+        bus.write8(0x0E00_0000, 0x01);
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0xA0);
+        bus.write8(0x0E00_0010, 0x12);
+        assert!(bus.flash_dirty());
+        assert_eq!(bus.read8(0x0E00_0010), 0x12);
+        assert_eq!(bus.flash()[0x0000_0010], 0xFF);
+        assert_eq!(bus.flash()[0x0001_0010], 0x12);
+    }
+
+    #[test]
+    fn flash_erases_sectors_and_loads_save_images() {
+        let mut bus = bus();
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0x80);
+        bus.write8(0x0E00_1000, 0x30);
+        assert_eq!(bus.read8(0x0E00_1000), 0xFF);
+
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0xA0);
+        bus.write8(0x0E00_1234, 0x7F);
+        assert_eq!(bus.read8(0x0E00_1234), 0x7F);
+
+        bus.load_flash(&vec![0x5A; 64 * 1024]).expect("64 KiB save");
+        assert_eq!(bus.flash()[0x0000_1234], 0x5A);
+        assert_eq!(bus.flash()[0x0001_1234], 0x5A);
+        assert!(!bus.flash_dirty());
+        assert!(bus.load_flash(&[0u8; 100]).is_err());
     }
 }

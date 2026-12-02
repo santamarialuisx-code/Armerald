@@ -41,11 +41,14 @@ pub const WAITCNT: u32 = 0x0400_0204;
 /// Master interrupt enable (`IME`).
 pub const IME: u32 = 0x0400_0208;
 /// General-purpose I/O data, used to bit-bang the RTC (`GPIO_DATA`).
-pub const GPIO_DATA: u32 = 0x0400_00C4;
+///
+/// The cartridge GPIO port lives in the Game Pak window, not the CPU I/O block:
+/// `0x040000C4` is DMA1's word count.
+pub const GPIO_DATA: u32 = 0x0800_00C4;
 /// General-purpose I/O direction (`GPIO_DIR`).
-pub const GPIO_DIR: u32 = 0x0400_00C6;
+pub const GPIO_DIR: u32 = 0x0800_00C6;
 /// General-purpose I/O control (`GPIO_CNT`).
-pub const GPIO_CNT: u32 = 0x0400_00C8;
+pub const GPIO_CNT: u32 = 0x0800_00C8;
 
 /// Base of the interrupt vectors the BIOS dispatches through, in EWRAM.
 pub const IRQ_HANDLER_POINTER: u32 = 0x0300_7FFC;
@@ -59,7 +62,7 @@ mod tests {
     fn registers_live_in_the_io_region() {
         for address in [
             DISPCNT, DISPSTAT, VCOUNT, BG0CNT, WIN0H, BLDCNT, SOUNDCNT_L, SOUNDBIAS, DMA0SAD,
-            TM0CNT_L, KEYINPUT, SIOCNT, IE, IF, WAITCNT, IME, GPIO_DATA, GPIO_DIR, GPIO_CNT,
+            TM0CNT_L, KEYINPUT, SIOCNT, IE, IF, WAITCNT, IME,
         ] {
             assert_eq!(
                 Region::of(address),
@@ -67,6 +70,9 @@ mod tests {
                 "{address:#010X} is not in the IO area"
             );
         }
+        assert_eq!(Region::of(GPIO_DATA), Some(Region::CartridgeRom0));
+        assert_eq!(Region::of(GPIO_DIR), Some(Region::CartridgeRom0));
+        assert_eq!(Region::of(GPIO_CNT), Some(Region::CartridgeRom0));
     }
 
     #[test]

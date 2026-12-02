@@ -155,11 +155,12 @@ one is **Flash 1 Mbit (128 KiB)**.
 | Flash 1 Mbit | `0x0E000000`–`0x0E01FFFF` | Command sequence + bank switch (`FLASH1M_V` library) |
 | EEPROM | serial port | Bit-banged through `0x04000128` registers |
 
-Flash 1 Mbit commands (all single 8-bit writes): unlock (`0xAA`/`0x55` to `0xE005555`/
-`0xE002AAA`), then `0x90` read-ID, `0x80` prepare-erase, `0x10` chip-erase, `0x30` sector
-erase, `0xF0` reset, and `0xB0`/`0xA0` select-bank/program in the 1 Mbit variant. Erase and
-program operations have strict timing windows; the runtime can model them as instantaneous
-but must honour the state machine and the readback of `0xD0`/`0x80` errors.
+Flash 1 Mbit commands (all single 8-bit writes): unlock (`0xAA`/`0x55` to
+`0x0E005555`/`0x0E002AAA`), then `0x90` read-ID, `0x80` prepare-erase, `0x10` chip-erase,
+`0x30` sector erase, `0xF0` reset, and `0xB0`/`0xA0` select-bank/program in the 1 Mbit
+variant. Erase and program operations complete instantaneously in the runtime; the state
+machine, bank switching and readback of the programmed/erased value are modelled, so the
+game's completion polling sees the expected DQ7 value.
 
 ---
 
@@ -170,14 +171,14 @@ Emerald's RTC is *not* memory-mapped: it hangs off the GPIO port and is bit-bang
 
 | Register | Address | Bits |
 | --- | --- | --- |
-| `GPIO_DATA` | `0x040000C4` | bit 0 `SCK`, bit 1 `SIO`, bit 2 `CS`, bit 3 `IRQ` |
-| `GPIO_DIR` | `0x040000C6` | Direction per bit |
-| `GPIO_CNT` | `0x040000C8` | 1 = general-purpose I/O enabled, 0 = normal use |
+| `GPIO_DATA` | `0x080000C4` | bit 0 `SCK`, bit 1 `SIO`, bit 2 `CS`, bit 3 `IRQ` |
+| `GPIO_DIR` | `0x080000C6` | Direction per bit, 1 = output |
+| `GPIO_CNT` | `0x080000C8` | 1 = general-purpose I/O enabled, 0 = normal use |
 
 Protocol: enable GPIO, raise `CS`, send a command byte MSB-first on `SIO` clocked by `SCK`,
-then read/write 7 bytes of BCD registers (second, minute, hour, day of week, day, month,
-year), lower `CS`, disable GPIO. Status register bits expose power loss (`0x80`) and the
-24/12-hour mode.
+then read/write 7 bytes of BCD registers (year, month, day, day of week, hour, minute,
+second), lower `CS`, disable GPIO. Data bytes are LSB-first. Status register bits expose
+power loss (`0x80`) and the 24/12-hour mode (`0x40`).
 
 The clock must be *modelled*, not stubbed: daily events, tides and the *Berry Glitch* repair
 all read it, and a fake that returns zeros makes the game behave as if the battery died every
