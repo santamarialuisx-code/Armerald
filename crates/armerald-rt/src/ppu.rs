@@ -380,11 +380,11 @@ impl Ppu {
             sample_x -= sample_x % mosaic_h;
             sample_y -= sample_y % mosaic_v;
         }
-        let (size_pixels, blocks) = match (cnt >> 14) & 3 {
-            0 => (128usize, 16usize),
-            1 => (256, 32),
-            2 => (512, 64),
-            _ => (1024, 128),
+        let size_pixels = match (cnt >> 14) & 3 {
+            0 => 128usize,
+            1 => 256,
+            2 => 512,
+            _ => 1024,
         };
         let reference = self.affine_refs[index - 2];
         let base = (index - 2) * 0x10;
@@ -411,8 +411,10 @@ impl Ppu {
         }
         let tx = tx as usize;
         let ty = ty as usize;
-        let blocks_per_row = blocks / 8;
-        let map_offset = ((ty / 8) * blocks_per_row + (tx / 8)) * 64 + (ty % 8) * 8 + (tx % 8);
+        // Affine backgrounds use one byte per tile in a linear, row-major map; they do not
+        // use the 8x8 entry blocks of text backgrounds.
+        let map_width_tiles = size_pixels / 8;
+        let map_offset = (ty / 8) * map_width_tiles + (tx / 8);
         let tile = *vram.get(map_base + map_offset)? as usize;
         let offset = char_base + tile * 64 + (ty % 8) * 8 + (tx % 8);
         let color_index = *vram.get(offset)? as usize;
@@ -477,11 +479,11 @@ impl Ppu {
             if left >= SCREEN_WIDTH as i32 || left + box_width <= 0 {
                 continue;
             }
-            let colors256 = attr0 & 0x1000 != 0;
+            let colors256 = attr0 & 0x2000 != 0;
             let tile_base = usize::from(attr2 & 0x03FF);
             let palette_bank = usize::from(attr2 >> 12);
             let priority = ((attr2 >> 10) & 3) as u8;
-            let obj_mosaic = attr0 & 0x0800 != 0;
+            let obj_mosaic = attr0 & 0x1000 != 0;
             let hflip = !rot_scale && attr1 & 0x1000 != 0;
             let vflip = !rot_scale && attr1 & 0x2000 != 0;
             let affine_index = usize::from((attr1 >> 9) & 0x1F);
@@ -1102,6 +1104,21 @@ mod tests {
     }
 
     #[test]
+    fn affine_map_is_linear_not_split_into_text_blocks() {
+        let (mut io, mut palette, mut vram, oam) = buffers();
+        write16(&mut io, 0x00, 0x0401); // mode 1, BG2 enabled
+        write16(&mut io, 0x0C, 0x4180); // char base 0, map base 1, 256x256
+        write16(&mut io, 0x20, 0x0100); // PA = 1.0
+        write16(&mut io, 0x26, 0x0100); // PD = 1.0
+        write16(&mut palette, 2, 0x001F); // palette entry 1 = red
+        vram[0x800] = 1; // map entry for (tx=0, ty=0) = tile 1
+        vram[0x48] = 1; // tile 1, row 1 pixel 0 = colour 1
+        let mut ppu = Ppu::new();
+        ppu.render_scanline(1, &io, &palette, &vram, &oam);
+        assert_eq!(ppu.framebuffer()[SCREEN_WIDTH], 0x001F);
+    }
+
+    #[test]
     fn a_sprite_renders_over_the_backdrop() {
         let (mut io, mut palette, mut vram, mut oam) = buffers();
         write16(&mut io, 0x00, 0x1000); // OBJ enabled, mode 0
@@ -1114,6 +1131,20 @@ mod tests {
         ppu.render_scanline(0, &io, &palette, &vram, &oam);
         assert_eq!(ppu.framebuffer()[0], 0x001F);
         assert_eq!(ppu.framebuffer()[8], 0, "outside the 8x8 sprite");
+    }
+
+    #[test]
+    fn a_256_colour_sprite_uses_the_high_palette() {
+        let (mut io, mut palette, mut vram, mut oam) = buffers();
+        write16(&mut io, 0x00, 0x1000); // OBJ enabled, mode 0
+        write16(&mut oam, 0, 0x2000); // y = 0, 8x8 square, 256 colours
+        write16(&mut oam, 2, 0x0000); // x = 0, size 0
+        write16(&mut oam, 4, 0x0000); // tile 0
+        vram[0x10000] = 0x01; // OBJ 256-colour tile 0, pixel 0 = colour 1
+        write16(&mut palette, 0x100 * 2 + 2, 0x001F); // OBJ palette entry 0x101
+        let mut ppu = Ppu::new();
+        ppu.render_scanline(0, &io, &palette, &vram, &oam);
+        assert_eq!(ppu.framebuffer()[0], 0x001F);
     }
 
     #[test]
