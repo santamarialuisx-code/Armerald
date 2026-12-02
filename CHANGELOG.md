@@ -63,6 +63,11 @@ acceptance runs are in `docs/ROADMAP.md`.
 
 ### Changed
 
+- **Player pacing follows the GBA frame rate and reports the two clocks separately.** The
+  worker paces to the exact GBA frame (280896 cycles at 16777216 Hz, 59.7275 Hz) instead of a
+  rounded 60 Hz, and the title bar now shows `Hz game` (emulated frame indices per second)
+  next to `fps display` (frames actually presented). A slow window therefore drops presentation
+  frames without being reported as a change in game speed.
 - The interpreter now interworks on every PC load (`bx`, `pop {pc}`, `ldr pc`, `ldm {pc}`),
   selects ARM/Thumb from bit 0, and keeps `CPSR.T` in sync with its local mode. This fixes the
   sound engine returning to Thumb callers in ARM state and executing a literal pool as code.

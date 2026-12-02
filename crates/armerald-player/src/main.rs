@@ -68,10 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|frames| *frames > 0);
         let mut observed = 0u64;
-        // The GBA refreshes at 60 Hz. Emulation would otherwise run as fast as the host can
-        // execute it (the release build is ~70 fps), making the game run fast instead of at
-        // real time.
-        let frame_time = Duration::from_secs_f64(1.0 / 60.0);
+        // The GBA frame is 280896 cycles at 16777216 Hz, i.e. 59.7275 Hz. Pacing to a round
+        // 60 Hz would run the game slightly fast. The deadline is advanced by exactly one
+        // emulated frame per delivered frame: when a frame is late the next one runs
+        // immediately, so a slow host loses rendering smoothness before it loses game speed.
+        let frame_time = Duration::from_nanos(16_742_706);
         let mut deadline = Instant::now();
         let observer_running = Arc::clone(&worker_running);
         let result = runtime.run_with(entry, move |frame| {
@@ -91,7 +92,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
             deadline += frame_time;
             let now = Instant::now();
-            if deadline > now {
+            if now < deadline {
+                // Windows' sleep granularity is coarser than a frame, but sleeping the
+                // remaining time keeps the average rate close to the GBA's 59.7275 Hz.
+                // Spinning the last millisecond was measured slower (timer granularity plus
+                // scheduler overhead), so the pacer stays a plain sleep.
                 thread::sleep(deadline - now);
             } else if now.duration_since(deadline) > Duration::from_millis(250) {
                 // Do not spiral trying to catch up after the host stalled (window drag,
@@ -138,6 +143,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut buffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut title_at = Instant::now();
     let mut title_frames = 0u64;
+    let mut title_first_index = None;
     let mut last_index = 0u64;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
@@ -180,6 +186,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if let Ok(frame) = frame_receiver.try_recv() {
             title_frames += 1;
             last_index = frame.index;
+            title_first_index.get_or_insert(frame.index);
             for (target, pixel) in buffer.iter_mut().zip(&frame.pixels) {
                 let red = u32::from(pixel & 0x1F) << 3;
                 let green = u32::from((pixel >> 5) & 0x1F) << 3;
@@ -194,9 +201,17 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         let title_elapsed = title_at.elapsed();
         if title_elapsed >= Duration::from_secs(1) {
-            let fps = title_frames as f64 / title_elapsed.as_secs_f64();
-            window.set_title(&format!("Armerald - {fps:.1} fps | frame {last_index}"));
+            let display_fps = title_frames as f64 / title_elapsed.as_secs_f64();
+            // Emulated frames per second, from the PPU frame indices: this is the game clock
+            // and stays at ~59.7 Hz even if the window presents fewer frames.
+            let game_hz = title_first_index.map_or(0.0, |first| {
+                last_index.saturating_sub(first) as f64 / title_elapsed.as_secs_f64()
+            });
+            window.set_title(&format!(
+                "Armerald - {game_hz:.1} Hz game | {display_fps:.1} fps display | frame {last_index}"
+            ));
             title_frames = 0;
+            title_first_index = None;
             title_at = Instant::now();
         }
         window.update_with_buffer(&buffer, SCREEN_WIDTH, SCREEN_HEIGHT)?;
