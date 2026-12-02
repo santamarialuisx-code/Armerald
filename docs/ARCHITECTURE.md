@@ -52,7 +52,7 @@ it without breaking anything.
 | `armerald-codegen` | Emits Rust functions from the analyzed graph: basic blocks, direct calls, dispatch tables, literal-pool folding. | M4 (done) |
 | `armerald-hw` | Dictionary of hardware facts: memory map and register addresses. No state, no `unsafe`. | M5 |
 | `armerald-rt` | The machine itself: bus with wait states, DMA, timers, IRQ controller, BIOS HLE, CPU banks, PPU modes 0–5 and the frame API. | M4–M5 |
-| `armerald-player` | Native frontend: `winit` window, framebuffer presentation, `cpal` audio, gamepad/keyboard input, frame loop, save states. | M6–M7 |
+| `armerald-player` | Native frontend: `minifb` window, framebuffer presentation, keyboard input, worker-thread frame loop. `winit`/`cpal`/gamepad support arrives in M7. | M6–M7 |
 | `emerald-gen` | The game crate. Its `build.rs` drives the recompiler and writes the generated module into `OUT_DIR`; the crate `include!`s it. | M4 (done) |
 | `armerald-cli` | The `armerald` binary: `rom-info`, `disasm`, `analyze`, and later `emit`, `build`, `run`. | M1, M3 (done) |
 
@@ -162,21 +162,30 @@ reproducible and cacheable.
   jump lands in recompiled code, on a return address, or back in the interpreter. A jump is
   treated as a return when its destination matches the recorded return address, regardless of
   the instruction form (`bx lr`, `pop {r0}; bx r0`, `pop {pc}`, `ldr pc`), so compiled Thumb
-  epilogues pop exactly one frame. There is no per-call instruction cap: a fallback call can be
-  the game's main loop, which legitimately never returns; callers bound a run with the
-  instruction budget or the frame observer. Every entry and call is counted.
+  epilogues pop exactly one frame. PC loads interwork like the hardware: `bx`, `pop {pc}`,
+  `ldr pc` and `ldm {pc}` select ARM or Thumb from bit 0 of the destination, while plain
+  branches and `mov pc, rN` keep the current state; `CPSR.T` is updated with the interpreter's
+  local mode so an interrupt saves the correct state. There is no per-call instruction cap: a
+  fallback call can be the game's main loop, which legitimately never returns; callers bound a
+  run with the instruction budget or the frame observer. Every entry and call is counted.
 * **Machine bootstrap.** `armerald-rt` provides the bus (`crates/armerald-rt/src/bus.rs`),
   CPU and banks (`cpu.rs`), flag primitives (`flags.rs`), SWI HLE (`bios.rs`), the PPU
   (`ppu.rs`) and the exception entry/return used when an interrupt is taken. The bus owns the
   display clock: scanlines render at cycle 1006, HBlank/VBlank/VCount IRQs and DMA triggers are
   derived from it, `VCOUNT`/`DISPSTAT` reads are live, and `WAITCNT` wait states are charged per
-  access. The BIOS SWIs are native Rust: decompression (LZ77/RL/Huffman), unfilters, BitUnPack,
+  access. Taking an IRQ by calling the game's dispatcher directly bypasses the BIOS vector, so
+  `Cpu::service_interrupts` saves and restores the interrupted `r0–r3`, `r12` and `lr` itself;
+  the dispatcher runs in ARM mode and returns through `exception_return`. The BIOS SWIs are
+  native Rust: decompression (LZ77/RL/Huffman), unfilters, BitUnPack,
   CpuSet/CpuFastSet, division, square root, arctangent and the affine helpers. Halt, Stop,
   IntrWait and VBlankIntrWait park the CPU and resume through the game's own handler.
 * **Frames.** `Runtime::run_with` installs an observer that receives a `Frame` at the VBlank
   boundary (the framebuffer is complete and frozen there); `Runtime::run_frames` collects
   owned frames with a stable hash. Rendering is single-threaded, so the same input and image
-  always produce the same frame hash.
+  always produce the same frame hash. `armerald-player` keeps the game on one worker thread and
+  sends owned frames to the `minifb` window, because suspending a generated Rust call stack at
+  an arbitrary frame boundary (as `run_frames(entry, 1)` does) is not equivalent to continuing
+  it; input reaches the runtime through an atomic sampled at the frame boundary.
 * **Verification.** `crates/armerald-codegen/tests/emission.rs` checks lowering rules on
   synthetic images; `crates/emerald-gen/tests/boot.rs` runs the real dump from the entry
   point to the first VBlank-synchronised main-loop iteration and asserts that every executed

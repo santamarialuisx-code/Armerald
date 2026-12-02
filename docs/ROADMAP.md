@@ -293,11 +293,23 @@ Acceptance: a ten-minute session without a crash, save and reload.
 Progress:
 
 * **Continuous execution unblocked.** `crates/emerald-gen/tests/m6_continuous.rs` streams
-  frames instead of collecting them: 600 frames by default (79 s in a debug build) and 10 000
-  frames behind `--ignored` (1 351 s). Both end on frame 10 001 / 601 with the same copyright
-  hash and zero faults. The game idles there because no input is injected yet.
-* Next: `KEYINPUT`/`KEYCNT` input API and scripted presses to pass the copyright screen, then
-  the player frontend, Flash save/load and the SII clock.
+  frames instead of collecting them: 600 frames by default (130 s in a debug build, last hash
+  `7fc65d7ed479e813`, 22 colours) and 10 000 frames behind `--ignored` (1 983 s, last hash
+  `b6ac157dd502ed10`, 20 colours). Both run without a fault.
+* **Input.** `KEYINPUT`/`KEYCNT` are modelled (active-low register, `KEYCNT` IRQ enable and
+  AND/OR mode), and the runtime exposes an active-high keypad API. `tests/m6_input.rs` boots
+  the real image, streams 200 idle frames, presses Start for 8 frames and then 180 more: all
+  three chunks complete without a fault, the frame hash changes, and the screen grows from 19
+  to 30 colours as the title/intro sequence plays.
+* **Interworking and IRQ fixes.** The interpreter now switches ARM/Thumb on every PC load
+  (`pop {pc}`, `ldr pc`, `ldm {pc}`), not only on `bx`, and keeps `CPSR.T` in sync with its
+  local mode. The runtime also preserves the interrupted `r0–r3`, `r12` and `lr` around the
+  game's IRQ dispatcher, as the BIOS vector does. Without these, the sound engine returned to
+  Thumb callers in ARM state and executed a literal pool as code.
+* **Player.** `armerald-player` runs the cartridge in a worker thread and exchanges frames and
+  key state with a `minifb` window, so the native call stack is never suspended mid-frame.
+* Next: Flash 1 Mbit save/load, the SII RTC and the portable `.sav`, then the ten-minute
+  save/reload acceptance and the route to the first battle.
 
 ## M7 — Polish · **planned**
 

@@ -15,6 +15,7 @@ answers a different question.
 | Boot acceptance | Does the real generated module execute from the entry point without desynchronising? | `crates/emerald-gen/tests/boot.rs` |
 | First-frame acceptance (M5) | Does the PPU render the cartridge's first real frame, deterministically? | `crates/emerald-gen/tests/m5_frame.rs` |
 | Continuous execution (M6) | Does the game keep running after boot without an interpreter fault? | `crates/emerald-gen/tests/m6_continuous.rs` |
+| Scripted input (M6) | Does a key press move the game past the boot screen? | `crates/emerald-gen/tests/m6_input.rs` |
 | Public test ROMs | Does the decoder survive *other people's* code? | `crates/armerald-arm/tests/real_images.rs`, `test-roms/` |
 | Differential runs (M6+) | Does the emulated machine match a reference emulator? | planned |
 | Determinism | Same input, same frame hash? | `crates/emerald-gen/tests/m5_frame.rs` (two independent runs) |
@@ -146,6 +147,25 @@ options, so bump `CODEGEN_VERSION` whenever the emitted text changes.
 $env:ARMERALD_ROM = "rom/Pokemon - Edicion Esmeralda (Spain).gba"
 cargo test -p emerald-gen --test m5_frame -- --nocapture
 ```
+
+The M6 runs are:
+
+```powershell
+cargo test -p emerald-gen --test m6_continuous -- --nocapture
+cargo test -p emerald-gen --test m6_input -- --nocapture
+# ten thousand frames, about 2.8 emulated minutes:
+cargo test -p emerald-gen --test m6_continuous -- --ignored --nocapture
+```
+
+`m6_input` boots the real image, streams 200 idle frames, holds Start for 8 frames and then
+streams 180 more. It asserts that all chunks complete, that the frame hash changes and that
+the title/intro screen has at least 20 distinct colours. Measured: 200 idle frames end with
+hash `6cae9b49133af425` / 19 colours, the Start chunk with `c7ed5155a6fa0060` / 22 colours and
+the final chunk with `42f12aa7ebf29cb0` / 30 colours.
+
+For manual review, `cargo run -p armerald-player -- "<dump>.gba"` opens a 3× window and maps
+arrows to the d-pad, Z/X to A/B, Enter to Start, Backspace to Select and A/S to L/R. The
+player runs the game on a worker thread; the window never steps the runtime frame by frame.
 
 `crates/armerald-rt` also carries PPU unit tests over synthetic buffers: forced blank, text
 and affine backgrounds, bitmap modes 3/5 (including the backdrop outside the bitmap), OBJ

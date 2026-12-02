@@ -36,10 +36,18 @@ the game's copyright screen at frame 16, deterministic hash `6b7af8a983381260`. 
 suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the measured runs and the M6
 interpreter-coverage limit.
 
-M6 has started: the interpreter call-stack leak in Thumb `pop {r0}; bx r0` epilogues is fixed
-and the per-call instruction cap is gone, so the cartridge now runs continuously. The
-regression streams 600 frames by default and 10 000 frames behind `--ignored`, both without a
-fault (the game idles on the copyright screen until input exists).
+M6 has started: the interpreter call-stack leak in Thumb `pop {r0}; bx r0` epilogues is fixed,
+the per-call instruction cap is gone, and the ARM/Thumb interworking and IRQ register bugs
+that corrupted the sound engine are fixed. The cartridge now runs continuously and a scripted
+Start press moves it past the boot/copyright screen into the title/intro sequence. A minimal
+player is available:
+
+```powershell
+cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba"
+```
+
+Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L, S = R.
+Flash save/load and the SII clock are the next M6 items.
 
 ## Requirements
 
