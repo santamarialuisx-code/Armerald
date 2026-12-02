@@ -15,6 +15,8 @@
 //! at raw pointers, and the crate contains no `unsafe`.
 
 use armerald_hw::Region;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::ppu::{CYCLES_PER_LINE, Color, HBLANK_START_CYCLE, LINES_PER_FRAME, Ppu, VISIBLE_LINES};
 use crate::rtc::SiiRtc;
@@ -108,6 +110,8 @@ pub struct Bus {
     flash_bank: usize,
     flash_command: FlashCommand,
     flash_dirty: bool,
+    /// Monotonic count of Flash program/erase operations, for save-completion polling.
+    flash_write_epoch: Arc<AtomicU64>,
     /// `IF`: interrupt request flags (write one to acknowledge).
     interrupt_flags: u16,
     /// Keypad state; all bits set means "nothing pressed".
@@ -160,6 +164,7 @@ impl Bus {
             flash_bank: 0,
             flash_command: FlashCommand::Idle,
             flash_dirty: false,
+            flash_write_epoch: Arc::new(AtomicU64::new(0)),
             interrupt_flags: 0,
             keyinput: 0x03FF,
             gpio_data: 0,
@@ -221,6 +226,14 @@ impl Bus {
     #[must_use]
     pub const fn flash_dirty(&self) -> bool {
         self.flash_dirty
+    }
+
+    /// Shared counter that advances on every Flash program or erase operation.
+    ///
+    /// The player polls it to wait for an in-game save to go quiet before flushing the image.
+    #[must_use]
+    pub fn flash_write_watch(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.flash_write_epoch)
     }
 
     /// Clears the dirty flag, for callers that just persisted the image.
@@ -981,6 +994,11 @@ impl Bus {
         let end = (sector + 0x1000).min(self.flash.len());
         self.flash[sector..end].fill(0xFF);
         self.flash_dirty = true;
+        self.note_flash_write();
+    }
+
+    fn note_flash_write(&self) {
+        self.flash_write_epoch.fetch_add(1, Ordering::Relaxed);
     }
 
     fn write_flash(&mut self, offset: u32, value: u8) {
@@ -1002,6 +1020,7 @@ impl Bus {
                 // Programming can only clear bits in NOR flash.
                 self.flash[index] &= value;
                 self.flash_dirty = true;
+                self.note_flash_write();
                 self.flash_command = FlashCommand::Idle;
             }
             FlashCommand::Erase => {
@@ -1013,6 +1032,7 @@ impl Bus {
                 } else if value == 0x10 {
                     self.flash.fill(0xFF);
                     self.flash_dirty = true;
+                    self.note_flash_write();
                     self.flash_command = FlashCommand::Idle;
                 } else {
                     self.flash_command = FlashCommand::Idle;
@@ -1253,6 +1273,7 @@ const fn apply_step(address: u32, step: i64) -> u32 {
 #[cfg(test)]
 mod tests {
     use super::{Bus, IRQ_KEYPAD, KEY_A, KEY_B, KEY_MASK, KEY_START};
+    use std::sync::atomic::Ordering;
 
     fn bus() -> Bus {
         let mut rom = vec![0u8; 0x1_0000];
@@ -1666,5 +1687,22 @@ mod tests {
         flash_unlock(&mut chip);
         chip.write8(0x0E00_5555, 0x10);
         assert!(chip.flash().iter().all(|byte| *byte == 0xFF));
+    }
+
+    #[test]
+    fn flash_write_watch_advances_on_program_and_erase() {
+        let mut bus = bus();
+        let watch = bus.flash_write_watch();
+        let start = watch.load(Ordering::Relaxed);
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0xA0);
+        bus.write8(0x0E00_0000, 0x12);
+        let programmed = watch.load(Ordering::Relaxed);
+        assert!(programmed > start);
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_5555, 0x80);
+        flash_unlock(&mut bus);
+        bus.write8(0x0E00_1000, 0x30);
+        assert!(watch.load(Ordering::Relaxed) > programmed);
     }
 }

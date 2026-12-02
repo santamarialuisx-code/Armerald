@@ -68,6 +68,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|frames| *frames > 0);
         let mut observed = 0u64;
+        // The game writes its save over many frames. When the window closes we keep the
+        // emulator running until the Flash has been quiet for a couple of seconds, then flush
+        // the image; cutting the write in half leaves a save the game rejects on boot.
+        let flash_writes = runtime.flash_write_watch();
+        let mut quitting = false;
+        let mut last_flash_epoch = flash_writes.load(Ordering::Relaxed);
+        let mut last_flash_frame = 0u64;
+        let quit_after_quiet_frames = 600;
         // The GBA frame is 280896 cycles at 16777216 Hz, i.e. 59.7275 Hz. Pacing to a round
         // 60 Hz would run the game slightly fast. The deadline is advanced by exactly one
         // emulated frame per delivered frame: when a frame is late the next one runs
@@ -76,9 +84,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let mut deadline = Instant::now();
         let observer_running = Arc::clone(&worker_running);
         let result = runtime.run_with(entry, move |frame| {
-            if !observer_running.load(Ordering::Relaxed)
-                || exit_after.is_some_and(|limit| observed >= limit)
-            {
+            if exit_after.is_some_and(|limit| observed >= limit) {
+                return armerald_rt::FrameControl::Stop;
+            }
+            if !observer_running.load(Ordering::Relaxed) {
+                quitting = true;
+            }
+            let epoch = flash_writes.load(Ordering::Relaxed);
+            if epoch != last_flash_epoch {
+                last_flash_epoch = epoch;
+                last_flash_frame = observed;
+            }
+            if quitting && observed.saturating_sub(last_flash_frame) >= quit_after_quiet_frames {
                 return armerald_rt::FrameControl::Stop;
             }
             observed += 1;

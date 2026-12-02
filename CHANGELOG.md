@@ -89,6 +89,12 @@ acceptance runs are in `docs/ROADMAP.md`.
 
 ### Fixed
 
+- **Closing the player during an in-game save truncated the `.sav`.** The worker flushed the
+  raw Flash image as soon as the window closed, so a save that was still writing sectors left
+  fewer than the 14 sector signatures the game writes; on boot the game reported
+  `Partida eliminada` (save data erased). The bus now exposes a Flash program/erase epoch and
+  the player keeps emulating after the window closes until the epoch has been quiet for ten
+  seconds, then flushes. A save written to completion reloads as `CONTINUAR` in the house.
 - **PPU title-screen graphics.** Two OAM/affine decoding bugs corrupted the Pokémon logo and
   left parts of the title invisible. OAM `attr0` bit 13 selects 256-colour tiles and bit 12
   enables mosaic, but the renderer tested bit 12 for 256 colours and bit 11 for mosaic, so the

@@ -48,7 +48,7 @@ cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba"
 cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba" "save/emerald.sav"
 ```
 
-Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L, S = R. The title bar shows the emulated game clock (`Hz game`, fixed at the GBA's 59.7275 Hz) separately from the window's presentation rate (`fps display`), so a slow window does not change the game speed. Use a release build for real-time speed (`cargo run --release -p armerald-player -- ...`).
+Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L, S = R. The title bar shows the emulated game clock (`Hz game`, fixed at the GBA's 59.7275 Hz) separately from the window's presentation rate (`fps display`), so a slow window does not change the game speed. Closing the window while the game is saving keeps the emulator running until the Flash write has been quiet for ten seconds, then flushes the `.sav`. Use a release build for real-time speed (`cargo run --release -p armerald-player -- ...`).
 The player reads and writes a raw 128 KiB `.sav` next to the ROM (or a second argument path)
 and keeps the emulated clock in a `.rtc` sidecar. Flash 1 Mbit, the SII RTC and the portable
 save file are implemented; the ten-minute save/reload acceptance is the remaining M6 step.
