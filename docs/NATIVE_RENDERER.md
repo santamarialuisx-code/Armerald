@@ -60,10 +60,14 @@ environment cannot create them. Visual Studio 2022 Build Tools are required on W
 - wgpu adapter probe, device and pipeline: **done**.
 - First GPU frame: **done** — a full-screen WGSL shader reconstructs text/affine BG layers,
   sprites, priority and the backdrop from raw VRAM/OAM/palette.
-- Title parity harness: **started**. The first measured title frame differs from the software
-  PPU in 12 580 of 38 400 pixels (32.76 %); the Pokémon logo and the EDICIÓN ESMERALDA text
-  are reconstructed, while clouds/blending and some sprite placement still differ.
-- Remaining for pixel parity: layer/priority edge cases, cloud palette or blend behavior,
-  affine-sprite coverage, windows and mosaic. Frames with those unsupported features return
-  `Ok(None)` and must keep using the software PPU.
+- Title parity: **pixel-perfect**. The frame at index 6000 matches the software PPU in all
+  38 400 pixels. The parity test (`cargo test --release -p emerald-gen --test native_render
+  -- --ignored --nocapture`) renders the frame on Vulkan and asserts zero differences.
+- Player integration: **done**. The player tries the native renderer by default and falls back
+  to the software PPU for a frame the shader cannot model. `ARMERALD_BACKEND=software` forces
+  the old path. In the first 6000 frames of a fresh boot, 2697 frames were native and 3303
+  used the fallback (the unsupported boot/bitmap screens).
+- Remaining for broader coverage: bitmap modes 3–5, windows, mosaic, affine sprites, text maps
+  larger than 256x256, and brightness effects. Those frames return `Ok(None)` and keep using
+  the software PPU.
 

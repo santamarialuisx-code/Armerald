@@ -3,7 +3,7 @@
 use std::sync::{Arc, Mutex};
 
 use armerald_gfx::{FrameState, Renderer, WgpuRenderer};
-use armerald_rt::{FrameControl, Runtime, RuntimeConfig};
+use armerald_rt::{FrameControl, Ppu, Runtime, RuntimeConfig};
 use emerald_gen::{IS_PLACEHOLDER, entry, load_cartridge};
 
 fn write_ppm(path: &std::path::Path, width: u32, height: u32, pixels: &[u32]) {
@@ -16,6 +16,35 @@ fn write_ppm(path: &std::path::Path, width: u32, height: u32, pixels: &[u32]) {
         ]);
     }
     std::fs::write(path, out).expect("write ppm");
+}
+
+fn software_layer(state: &FrameState, dispcnt: u16) -> Vec<u32> {
+    let mut io = state.io.clone();
+    io[0..2].copy_from_slice(&dispcnt.to_le_bytes());
+    io[0x50..0x52].fill(0);
+    let mut palette = vec![0u8; 0x400];
+    for (index, color) in state.palette.iter().take(512).enumerate() {
+        palette[index * 2..index * 2 + 2].copy_from_slice(&color.to_le_bytes());
+    }
+    let mut ppu = Ppu::new();
+    for background in 0..2 {
+        for axis in 0..2 {
+            let reference = state.bg_reference[background][axis];
+            ppu.write_affine_reference(background, axis, false, reference as u16);
+            ppu.write_affine_reference(background, axis, true, ((reference as u32) >> 16) as u16);
+        }
+    }
+    for line in 0..160 {
+        ppu.render_scanline(line, &io, &palette, &state.vram, &state.oam);
+    }
+    ppu.framebuffer()
+        .iter()
+        .map(|pixel| {
+            (u32::from((pixel & 0x1F) << 3) << 16)
+                | (u32::from(((pixel >> 5) & 0x1F) << 3) << 8)
+                | u32::from(((pixel >> 10) & 0x1F) << 3)
+        })
+        .collect()
 }
 
 #[test]
@@ -52,6 +81,10 @@ fn native_title_parity() {
         .expect("capture lock")
         .take()
         .expect("frame 6000");
+    eprintln!(
+        "ppu affine ref {:?}",
+        runtime.cpu().bus.ppu().affine_reference(0)
+    );
     let mut renderer = match WgpuRenderer::new() {
         Ok(renderer) => renderer,
         Err(error) => {
@@ -77,12 +110,56 @@ fn native_title_parity() {
         "native parity: {mismatches}/{} pixels differ ({ratio:.2}%), max channel diff {max_difference}",
         reference.len()
     );
+    assert_eq!(
+        mismatches, 0,
+        "the reconstructed title frame must match the software PPU pixel for pixel"
+    );
     let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join("..")
         .join("target")
         .join("test-saves");
     std::fs::create_dir_all(&directory).expect("output dir");
+    eprintln!(
+        "dispcnt {:#06X} bgcnt {:04X?} bldcnt {:#06X} bldalpha {:#06X} bldy {:#06X}",
+        state.dispcnt,
+        state.bgcnt,
+        state.effects.bldcnt,
+        state.effects.bldalpha,
+        state.effects.bldy
+    );
+    eprintln!(
+        "raw io dispcnt {:02X?} bldcnt {:02X?} bldalpha {:02X?}",
+        &state.io[0..2],
+        &state.io[0x50..0x52],
+        &state.io[0x52..0x54]
+    );
+    for (name, dispcnt) in [
+        ("bg0", 0x0101u16),
+        ("bg1", 0x0201),
+        ("bg2", 0x0401),
+        ("obj", 0x1001),
+    ] {
+        let mut variant = state.clone();
+        variant.dispcnt = dispcnt;
+        variant.io[0] = (dispcnt & 0xFF) as u8;
+        variant.io[1] = (dispcnt >> 8) as u8;
+        if let Some(image) = renderer.draw(&variant).expect("variant draw") {
+            write_ppm(
+                &directory.join(format!("native-{name}.ppm")),
+                image.width,
+                image.height,
+                &image.pixels,
+            );
+        }
+        let software = software_layer(&state, dispcnt);
+        write_ppm(
+            &directory.join(format!("software-{name}.ppm")),
+            240,
+            160,
+            &software,
+        );
+    }
     write_ppm(
         &directory.join("native-title.ppm"),
         image.width,

@@ -259,6 +259,19 @@ impl WgpuRenderer {
         let mut registers = [0u8; 96];
         let count = frame.io.len().min(registers.len());
         registers[..count].copy_from_slice(&frame.io[..count]);
+        // BGxX/BGxY are not stored in the raw I/O array: reads are synthesised from the PPU's
+        // internal 28-bit reference. Put the real values in the uniform so the shader sees them.
+        for (background, reference) in frame.bg_reference.iter().enumerate() {
+            let base = 0x28 + background * 0x10;
+            for (axis, value) in reference.iter().enumerate() {
+                let value = *value;
+                let low = (value as u32 & 0xFFFF) as u16;
+                let high = ((value as u32 >> 16) as u16) & 0x0FFF;
+                let offset = base + axis * 4;
+                registers[offset..offset + 2].copy_from_slice(&low.to_le_bytes());
+                registers[offset + 2..offset + 4].copy_from_slice(&high.to_le_bytes());
+            }
+        }
         self.queue.write_buffer(&self.uniform_buffer, 0, &registers);
 
         let mut palette = vec![0u8; 256 * 2 * 4];

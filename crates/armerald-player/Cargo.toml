@@ -8,6 +8,7 @@ license.workspace = true
 authors.workspace = true
 
 [dependencies]
+armerald-gfx = { path = "../armerald-gfx" }
 armerald-rt = { path = "../armerald-rt" }
 emerald-gen = { path = "../emerald-gen" }
 minifb = "0.27"

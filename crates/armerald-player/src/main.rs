@@ -23,6 +23,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 mod gamepad;
 
+use armerald_gfx::Renderer;
 use armerald_rt::{
     KEY_A, KEY_B, KEY_DOWN, KEY_L, KEY_LEFT, KEY_R, KEY_RIGHT, KEY_SELECT, KEY_START, KEY_UP,
     OwnedFrame, Runtime, RuntimeConfig, SCREEN_HEIGHT, SCREEN_WIDTH, Stop,
@@ -86,6 +87,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|frames| *frames > 0);
         let mut observed = 0u64;
+        // The reconstructed renderer is the default; `ARMERALD_BACKEND=software` keeps the
+        // original PPU path. Frames the shader cannot model fall back per frame, so a scene
+        // that is not covered yet still runs.
+        let force_software = std::env::var("ARMERALD_BACKEND")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("software"));
+        let mut native = if force_software {
+            None
+        } else {
+            match armerald_gfx::WgpuRenderer::new() {
+                Ok(renderer) => {
+                    eprintln!("native renderer: {}", renderer.name());
+                    Some(renderer)
+                }
+                Err(error) => {
+                    eprintln!("native renderer unavailable, using software PPU: {error}");
+                    None
+                }
+            }
+        };
+        let native_frames_shared = Arc::new(AtomicU64::new(0));
+        let software_frames_shared = Arc::new(AtomicU64::new(0));
+        let observer_native_frames = Arc::clone(&native_frames_shared);
+        let observer_software_frames = Arc::clone(&software_frames_shared);
+        let mut native_failed = false;
         // The game writes its save over many frames. When the window closes we keep the
         // emulator running until the Flash has been quiet for a couple of seconds, then flush
         // the image; cutting the write in half leaves a save the game rejects on boot.
@@ -118,11 +143,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             observed += 1;
             worker_last_frame.store(frame.index, Ordering::Relaxed);
+            let pixels = if let (Some(renderer), false) = (native.as_mut(), native_failed) {
+                match renderer.draw(&armerald_gfx::FrameState::capture(&frame.display)) {
+                    Ok(Some(image)) => {
+                        observer_native_frames.fetch_add(1, Ordering::Relaxed);
+                        to_bgr555(&image.pixels)
+                    }
+                    Ok(None) => {
+                        observer_software_frames.fetch_add(1, Ordering::Relaxed);
+                        frame.pixels.to_vec()
+                    }
+                    Err(error) => {
+                        eprintln!("native renderer failed, using software PPU: {error}");
+                        native_failed = true;
+                        observer_software_frames.fetch_add(1, Ordering::Relaxed);
+                        frame.pixels.to_vec()
+                    }
+                }
+            } else {
+                observer_software_frames.fetch_add(1, Ordering::Relaxed);
+                frame.pixels.to_vec()
+            };
             let owned = OwnedFrame {
                 index: frame.index,
                 width: frame.width,
                 height: frame.height,
-                pixels: frame.pixels.to_vec(),
+                pixels,
             };
             let _ = frame_sender.try_send(owned);
 
@@ -142,6 +188,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             armerald_rt::FrameControl::Continue
         });
         let flash_changed = runtime.flash_dirty();
+        eprintln!(
+            "renderer frames: {} native, {} software fallback",
+            native_frames_shared.load(Ordering::Relaxed),
+            software_frames_shared.load(Ordering::Relaxed)
+        );
         if let Err(error) = runtime.flush_save() {
             eprintln!("could not write save: {error}");
         } else if let Some(path) = &save_path {
@@ -270,6 +321,19 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// Appends a diagnostic line to the crash log next to the save.
+/// Packs native 8-bit RGB into the 15-bit framebuffer the window already consumes.
+fn to_bgr555(pixels: &[u32]) -> Vec<u16> {
+    pixels
+        .iter()
+        .map(|pixel| {
+            let red = ((pixel >> 16) & 0xFF) as u16 >> 3;
+            let green = ((pixel >> 8) & 0xFF) as u16 >> 3;
+            let blue = (pixel & 0xFF) as u16 >> 3;
+            red | (green << 5) | (blue << 10)
+        })
+        .collect()
+}
+
 fn append_log(path: &Path, message: &str) {
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
         let _ = writeln!(file, "{message}");
