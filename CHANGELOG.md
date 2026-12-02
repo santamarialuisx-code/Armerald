@@ -14,6 +14,14 @@ acceptance runs are in `docs/ROADMAP.md`.
 
 ### Added
 
+- **Native renderer foundation and first wgpu frame.** `Frame` now carries a `DisplayFrame`
+  (display registers, affine state, effects, palette, VRAM, OAM and the software reference).
+  The new `armerald-gfx` crate defines `FrameState`/`Renderer` and a Vulkan/wgpu backend whose
+  WGSL shader reconstructs text and affine backgrounds, sprites, priority and the backdrop
+  from the raw GBA state. The title-screen parity harness measures 32.76 % differing pixels;
+  blending/clouds and a few sprite placements still differ, so unsupported frames keep the
+  software PPU fallback. Windows builds now use the MSVC toolchain because `wgpu`'s
+  dependencies need import libraries that the GNU toolchain cannot generate here.
 - **Optional gamepad support.** `armerald-player` polls an Xbox-compatible controller through
   the Windows XInput API and merges it with the keyboard: left stick or d-pad, A/B, Start/Back
   and LB/RB. Without a controller the frontend behaves exactly as before.

@@ -93,6 +93,7 @@ version = "0.1.0"
 dependencies = [
  "armerald-rt",
  "bytemuck",
+ "pollster",
  "wgpu",
 ]
 
@@ -346,6 +347,7 @@ dependencies = [
  "armerald-analyze",
  "armerald-codegen",
  "armerald-core",
+ "armerald-gfx",
  "armerald-rt",
  "thiserror",
 ]
@@ -840,6 +842,12 @@ name = "plain"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
+
+[[package]]
+name = "pollster"
+version = "0.4.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2f3a9f18d041e6d0e102a0a46750538147e5e8992d3b4873aaafee2520b00ce3"
 
 [[package]]
 name = "portable-atomic"

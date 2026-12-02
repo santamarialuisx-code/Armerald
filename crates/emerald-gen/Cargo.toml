@@ -16,3 +16,6 @@ thiserror.workspace = true
 armerald-analyze.workspace = true
 armerald-codegen.workspace = true
 armerald-core.workspace = true
+
+[dev-dependencies]
+armerald-gfx = { path = "../armerald-gfx" }
