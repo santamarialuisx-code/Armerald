@@ -26,7 +26,9 @@ acceptance runs are in `docs/ROADMAP.md`.
   program, 4 KiB sector erase and chip erase, tracks a dirty flag, and loads/stores raw
   128 KiB `.sav` images (64 KiB images are mirrored into both banks). The SII S-3511A clock is
   modelled as a three-wire GPIO device at `0x080000C4`, with command/data bit order, BCD
-  date/time, status and deterministic advancement from emulated cycles.
+  date/time, status and deterministic advancement from emulated cycles. The erase state
+  machine accepts the `FLASH1M_V103` driver's **second unlock sequence** (`AA`/`55` after
+  `80`), which the game emits before `30`/`10`.
 - **M6 save/RTC integration** (`crates/emerald-gen/tests/m6_save_rtc.rs`): boots with a
   configured save, runs 200 frames, checks the RTC advanced, flushes and reloads the image.
 - **Player saves.** `armerald-player` loads/writes the raw `.sav` (default next to the ROM, or
