@@ -55,9 +55,12 @@ save file are implemented; the ten-minute save/reload acceptance is the remainin
 
 ## Requirements
 
-* **Rust stable ≥ 1.85**, edition 2024 (`rust-toolchain.toml` pins `stable`).
-* Any host toolchain: the workspace has no native build dependencies — on Windows both the
-  MSVC and the GNU (MinGW) rustup toolchains work.
+* **Rust stable ≥ 1.85**, edition 2024 (`rust-toolchain.toml` pins the toolchain).
+* **Windows:** the MSVC Rust toolchain and Visual Studio 2022 Build Tools. The native
+  renderer uses `wgpu`/Vulkan; the older `windows-gnu` toolchain cannot generate the import
+  libraries its dependencies need (`dlltool`). Linux uses the default Rust toolchain.
+* No game assets are needed to build the CLI or the runtime tests; the cartridge is supplied
+  through `ARMERALD_ROM` or `rom/`.
 * **Your own cartridge dump.** You must dump your own copy of the game; see
   [`docs/LEGAL.md`](docs/LEGAL.md).
 
@@ -179,6 +182,7 @@ crates/
   armerald-hw/             memory map and register addresses
   armerald-rt/             bus, PPU, timers, DMA, IRQ, BIOS HLE, frames  (M4–M5)
   armerald-player/         window, audio, input, frame loop              (M6–M7)
+  armerald-gfx/            native frame state and renderer backends     (native renderer)
   emerald-gen/             the game crate; build.rs drives the recompiler (M4)
   armerald-cli/            the `armerald` binary
 docs/                      ROM dossier, architecture, hardware, roadmap, legal

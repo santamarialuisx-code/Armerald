@@ -51,8 +51,8 @@ pub use flags::{
 };
 pub use interpreter::InterpretOutcome;
 pub use ppu::{
-    CYCLES_PER_LINE, Color, FRAME_PIXELS, Frame, FrameControl, HBLANK_START_CYCLE, LINES_PER_FRAME,
-    SCREEN_HEIGHT, SCREEN_WIDTH, VISIBLE_LINES,
+    CYCLES_PER_LINE, Color, DisplayFrame, FRAME_PIXELS, Frame, FrameControl, HBLANK_START_CYCLE,
+    LINES_PER_FRAME, SCREEN_HEIGHT, SCREEN_WIDTH, VISIBLE_LINES,
 };
 pub use stop::Stop;
 

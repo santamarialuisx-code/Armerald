@@ -51,6 +51,48 @@ pub enum FrameControl {
     Stop,
 }
 
+/// Display state captured when a frame completes, for a native renderer.
+///
+/// Unlike [`Frame::pixels`], this is the inputs of the GBA display: the renderer decides how
+/// to turn tilemaps, sprites and effects into pixels. The slices borrow the emulator's memory
+/// for the duration of the observer call.
+#[derive(Debug, Clone, Copy)]
+pub struct DisplayFrame<'a> {
+    /// `DISPCNT`.
+    pub dispcnt: u16,
+    /// `BG0CNT`..`BG3CNT`.
+    pub bgcnt: [u16; 4],
+    /// `BG0HOFS`..`BG3VOFS`, in pixels.
+    pub bg_offset: [[u16; 2]; 4],
+    /// Affine parameters for BG2 and BG3: `PA`, `PB`, `PC`, `PD`.
+    pub bg_affine: [[i16; 4]; 2],
+    /// Affine reference points for BG2 and BG3, in 19.8 fixed point.
+    pub bg_reference: [[i32; 2]; 2],
+    /// `BLDCNT`.
+    pub bldcnt: u16,
+    /// `BLDALPHA`.
+    pub bldalpha: u16,
+    /// `BLDY`.
+    pub bldy: u16,
+    /// `MOSAIC`.
+    pub mosaic: u16,
+    /// `WIN0H`, `WIN1H`, `WIN0V`, `WIN1V`.
+    pub window_ranges: [u16; 4],
+    /// `WININ`.
+    pub winin: u16,
+    /// `WINOUT`.
+    pub winout: u16,
+    /// Palette RAM, two bytes per entry.
+    pub palette: &'a [u8],
+    /// VRAM, including the object character area.
+    pub vram: &'a [u8],
+    /// OAM.
+    pub oam: &'a [u8],
+    /// The software PPU's result for this frame, used as the reference until a native
+    /// backend can reproduce every effect.
+    pub reference: &'a [Color],
+}
+
 /// One completed frame, borrowed from the PPU that produced it.
 #[derive(Debug, Clone, Copy)]
 pub struct Frame<'a> {
@@ -62,6 +104,8 @@ pub struct Frame<'a> {
     pub height: usize,
     /// One BGR555 colour per pixel, top-left first.
     pub pixels: &'a [Color],
+    /// Display inputs for the native renderer.
+    pub display: DisplayFrame<'a>,
 }
 
 /// One of the six things the compositor can draw at a pixel.

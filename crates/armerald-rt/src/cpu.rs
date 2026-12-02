@@ -688,6 +688,7 @@ impl Cpu {
                     width: SCREEN_WIDTH,
                     height: SCREEN_HEIGHT,
                     pixels: self.bus.framebuffer(),
+                    display: self.bus.display_frame(),
                 };
                 let control = observer(frame);
                 self.frame_observer.0 = Some(observer);

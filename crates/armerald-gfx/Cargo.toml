@@ -1,0 +1,13 @@
+[package]
+name = "armerald-gfx"
+description = "Native renderer abstraction for the recompiled game: frame state, software reference and GPU backend"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+authors.workspace = true
+
+[dependencies]
+armerald-rt = { workspace = true }
+bytemuck = { version = "1.24", features = ["derive"] }
+wgpu = { version = "=26.0.1", default-features = false, features = ["std", "vulkan", "wgsl"] }
