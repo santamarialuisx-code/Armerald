@@ -92,7 +92,12 @@ pub fn load_cartridge() -> Result<Option<Rom>, BootError> {
 
 /// Loads a cartridge from an explicit path (or reports absence), checking the revision the
 /// module was recompiled from.
-fn load_cartridge_from(path: Option<PathBuf>) -> Result<Option<Rom>, BootError> {
+///
+/// # Errors
+///
+/// Returns the loader error when the image exists but is not a valid cartridge, or
+/// [`BootError::Revision`] when it is a different revision than the generated module.
+pub fn load_cartridge_from(path: Option<PathBuf>) -> Result<Option<Rom>, BootError> {
     match path {
         Some(path) => {
             let rom = Rom::load(&path)?;

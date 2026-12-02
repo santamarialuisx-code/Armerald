@@ -438,7 +438,7 @@ fn write_entry(source: &mut String, entry_address: u32, entry_function: &str) {
     let _ = writeln!(source);
     let _ = writeln!(
         source,
-        "/// Starts execution at the cartridge entry point and runs until the program stops."
+        "/// Starts execution at the cartridge entry point, or resumes at the current PC."
     );
     let _ = writeln!(source, "pub fn entry(cpu: &mut Cpu) -> Step {{");
     let _ = writeln!(source, "    cpu.set_irq_handler(irq);");
@@ -446,8 +446,12 @@ fn write_entry(source: &mut String, entry_address: u32, entry_function: &str) {
         source,
         "    cpu.set_code_checks(is_recompiled_address, is_return_address);"
     );
-    let _ = writeln!(source, "    cpu.pc = {entry_address:#010X}u32;");
-    let _ = writeln!(source, "    {entry_function}(cpu)");
+    let _ = writeln!(source, "    if cpu.pc == 0 {{");
+    let _ = writeln!(source, "        cpu.pc = {entry_address:#010X}u32;");
+    let _ = writeln!(source, "        {entry_function}(cpu)");
+    let _ = writeln!(source, "    }} else {{");
+    let _ = writeln!(source, "        dispatch(cpu, cpu.pc, cpu.is_thumb())");
+    let _ = writeln!(source, "    }}");
     let _ = writeln!(source, "}}");
 }
 

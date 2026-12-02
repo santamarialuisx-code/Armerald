@@ -64,6 +64,31 @@ struct DmaChannel {
     timing: u8,
 }
 
+/// Keypad bit for A (active-high in the input API; `KEYINPUT` reads it active-low).
+pub const KEY_A: u16 = 1 << 0;
+/// Keypad bit for B.
+pub const KEY_B: u16 = 1 << 1;
+/// Keypad bit for Select.
+pub const KEY_SELECT: u16 = 1 << 2;
+/// Keypad bit for Start.
+pub const KEY_START: u16 = 1 << 3;
+/// Keypad bit for Right.
+pub const KEY_RIGHT: u16 = 1 << 4;
+/// Keypad bit for Left.
+pub const KEY_LEFT: u16 = 1 << 5;
+/// Keypad bit for Up.
+pub const KEY_UP: u16 = 1 << 6;
+/// Keypad bit for Down.
+pub const KEY_DOWN: u16 = 1 << 7;
+/// Keypad bit for R.
+pub const KEY_R: u16 = 1 << 8;
+/// Keypad bit for L.
+pub const KEY_L: u16 = 1 << 9;
+/// Mask of the ten keypad bits.
+pub const KEY_MASK: u16 = 0x03FF;
+/// `IF` bit raised by the keypad interrupt.
+pub const IRQ_KEYPAD: u16 = 12;
+
 /// The cartridge and the GBA's memory-mapped hardware.
 #[derive(Debug)]
 pub struct Bus {
@@ -200,6 +225,42 @@ impl Bus {
     /// Acknowledges the interrupt request bits in `mask` (write-one-to-clear).
     pub fn acknowledge_interrupts(&mut self, mask: u16) {
         self.interrupt_flags &= !mask;
+    }
+
+    /// Sets the pressed keys (active-high, see [`KEY_A`] and friends).
+    ///
+    /// `KEYINPUT` exposes the complement (a zero bit means pressed), and the keypad IRQ
+    /// condition in `KEYCNT` is re-evaluated immediately.
+    pub fn set_keypad(&mut self, pressed: u16) {
+        self.keyinput = !pressed & KEY_MASK;
+        self.update_keypad_interrupt();
+    }
+
+    /// Keys currently pressed, in the active-high form used by [`Bus::set_keypad`].
+    #[must_use]
+    pub const fn pressed_keys(&self) -> u16 {
+        !self.keyinput & KEY_MASK
+    }
+
+    /// Evaluates the `KEYCNT` condition and raises the keypad `IF` bit when it holds.
+    fn update_keypad_interrupt(&mut self) {
+        let control = u16::from_le_bytes([self.io[0x32], self.io[0x33]]);
+        if control & 0x4000 == 0 {
+            return;
+        }
+        let mask = control & KEY_MASK;
+        if mask == 0 {
+            return;
+        }
+        let selected = self.pressed_keys() & mask;
+        let condition = if control & 0x8000 != 0 {
+            selected == mask // AND: every selected key is down
+        } else {
+            selected != 0 // OR: at least one selected key is down
+        };
+        if condition {
+            self.request_interrupt(IRQ_KEYPAD);
+        }
     }
 
     /// Enables or disables the wait-state cost of data accesses.
@@ -828,8 +889,12 @@ impl Bus {
                 }
                 self.vcount_matched = matched;
             }
-            // KEYINPUT is read-only; KEYCNT next to it is storage.
+            // KEYINPUT is read-only; KEYCNT enables and configures the keypad IRQ.
             0x0130 => {}
+            0x0132 => {
+                self.io[0x32..0x34].copy_from_slice(&value.to_le_bytes());
+                self.update_keypad_interrupt();
+            }
             // Writing one to an IF bit acknowledges it.
             0x0202 => self.interrupt_flags &= !value,
             // GPIO data: only the bits marked as outputs are driven; keep it simple and
@@ -996,7 +1061,7 @@ const fn apply_step(address: u32, step: i64) -> u32 {
 
 #[cfg(test)]
 mod tests {
-    use super::Bus;
+    use super::{Bus, IRQ_KEYPAD, KEY_A, KEY_B, KEY_MASK, KEY_START};
 
     fn bus() -> Bus {
         let mut rom = vec![0u8; 0x1_0000];
@@ -1195,6 +1260,38 @@ mod tests {
         bus.write16(0x0400_0102, 0x0080 | 0x0040);
         bus.advance(1);
         assert_eq!(bus.interrupt_flags() & (1 << 3), 1 << 3);
+    }
+
+    #[test]
+    fn keypad_is_active_low_and_keycnt_raises_the_key_irq() {
+        let mut bus = bus();
+        assert_eq!(bus.read16(0x0400_0130), KEY_MASK);
+        assert_eq!(bus.pressed_keys(), 0);
+        bus.set_keypad(KEY_START);
+        assert_eq!(bus.read16(0x0400_0130), KEY_MASK & !KEY_START);
+        assert_eq!(bus.pressed_keys(), KEY_START);
+
+        // OR mode, Start selected, IRQ enabled.
+        bus.write16(0x0400_0132, 0x4000 | KEY_START);
+        assert_eq!(bus.interrupt_flags() & (1 << IRQ_KEYPAD), 1 << IRQ_KEYPAD);
+        bus.acknowledge_interrupts(1 << IRQ_KEYPAD);
+        assert_eq!(bus.interrupt_flags() & (1 << IRQ_KEYPAD), 0);
+
+        // Releasing Start and pressing a key outside the mask must not retrigger it.
+        bus.set_keypad(KEY_A);
+        assert_eq!(bus.interrupt_flags() & (1 << IRQ_KEYPAD), 0);
+    }
+
+    #[test]
+    fn keycnt_and_mode_needs_every_selected_key() {
+        let mut bus = bus();
+        // AND mode, A+B selected, IRQ enabled.
+        bus.write16(0x0400_0132, 0x8000 | 0x4000 | KEY_A | KEY_B);
+        assert_eq!(bus.interrupt_flags() & (1 << IRQ_KEYPAD), 0);
+        bus.set_keypad(KEY_A);
+        assert_eq!(bus.interrupt_flags() & (1 << IRQ_KEYPAD), 0);
+        bus.set_keypad(KEY_A | KEY_B);
+        assert_eq!(bus.interrupt_flags() & (1 << IRQ_KEYPAD), 1 << IRQ_KEYPAD);
     }
 
     #[test]

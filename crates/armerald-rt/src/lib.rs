@@ -34,7 +34,10 @@ mod interpreter;
 mod ppu;
 mod stop;
 
-pub use bus::Bus;
+pub use bus::{
+    Bus, IRQ_KEYPAD, KEY_A, KEY_B, KEY_DOWN, KEY_L, KEY_LEFT, KEY_MASK, KEY_R, KEY_RIGHT,
+    KEY_SELECT, KEY_START, KEY_UP,
+};
 pub use cpu::{
     Cpu, IRQ_RETURN_SENTINEL, MODE_FIQ, MODE_IRQ, MODE_SVC, MODE_USER, Stats, Step, Trace,
 };
@@ -126,6 +129,22 @@ impl Runtime {
         &mut self.cpu
     }
 
+    /// Sets the pressed keys (active-high, see [`KEY_A`] and friends).
+    pub fn set_keypad(&mut self, pressed: u16) {
+        self.cpu.set_keypad(pressed);
+    }
+
+    /// Installs a host keypad source, sampled once per completed frame.
+    pub fn set_keypad_source(&mut self, source: std::sync::Arc<std::sync::atomic::AtomicU16>) {
+        self.cpu.set_keypad_source(source);
+    }
+
+    /// Keys currently pressed, in the active-high input form.
+    #[must_use]
+    pub const fn pressed_keys(&self) -> u16 {
+        self.cpu.pressed_keys()
+    }
+
     /// Runs the recompiled game from its entry point until it stops.
     ///
     /// The stop is the interesting part: a [`Stop::Frame`] means the observer asked to stop,
@@ -161,6 +180,11 @@ impl Runtime {
     ///
     /// Returns copies of the frames in completion order, so a test can assert on pixels
     /// without re-running the machine.
+    ///
+    /// Each call resumes through `entry` at the current PC. Generated code is native Rust, so
+    /// suspending it at a frame boundary loses the native call chain; use this for chunked
+    /// acceptance runs, not as a per-frame stepping API. Interactive frontends keep the game
+    /// on a worker thread and use [`Runtime::run_with`] instead.
     ///
     /// # Errors
     ///
