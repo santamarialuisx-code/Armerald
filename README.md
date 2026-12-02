@@ -22,7 +22,7 @@ DMA, interrupts, Flash save, real-time clock).
 | M3 | Static analysis, function discovery, coverage report | ✅ done |
 | M4 | Rust code generation, runtime bootstrap, boot to first VBlank | ✅ done |
 | M5 | Hardware runtime: PPU, display/IRQ/DMA/timer timing, BIOS wait calls, frames | ✅ done |
-| M6 | Playable: title → intro → first battle, save/load | ⏳ planned |
+| M6 | Playable: title → intro → first battle, save/load | 🚧 in progress |
 | M7 | Audio, input, save states, packaging | ⏳ planned |
 
 M0–M5 are done: every crate exists, `rom-info` and `disasm` work against the real
@@ -35,6 +35,11 @@ VBlank-synchronised main-loop iteration, and the M5 runtime renders the first re
 the game's copyright screen at frame 16, deterministic hash `6b7af8a983381260`. The test
 suite is green. See [`docs/ROADMAP.md`](docs/ROADMAP.md) for the measured runs and the M6
 interpreter-coverage limit.
+
+M6 has started: the interpreter call-stack leak in Thumb `pop {r0}; bx r0` epilogues is fixed
+and the per-call instruction cap is gone, so the cartridge now runs continuously. The
+regression streams 600 frames by default and 10 000 frames behind `--ignored`, both without a
+fault (the game idles on the copyright screen until input exists).
 
 ## Requirements
 

@@ -21,10 +21,9 @@ use armerald_hw::Region;
 use crate::cpu::Cpu;
 use crate::stop::Stop;
 
-/// Upper bound on instructions executed by one fallback call.
-///
-/// A copied routine that never returns is a bug, not something to wait for.
-const INTERPRET_LIMIT: u64 = 4_000_000;
+// The interpreter has no per-call instruction limit: a fallback call can be the game's main
+// loop, which legitimately never returns. Callers that need a bound set an instruction budget
+// on `Cpu` or stop from the frame observer.
 /// Upper bound on the interpreter's internal call depth.
 const INTERPRET_DEPTH: usize = 1024;
 
@@ -80,16 +79,9 @@ impl Cpu {
             Mode::Arm
         };
         let mut pc = target & !1;
-        let started = self.stats.instructions;
         let mut calls: Vec<u32> = Vec::new();
         let mut irq_check = 0u32;
         loop {
-            if self.stats.instructions - started >= INTERPRET_LIMIT {
-                return Err(Stop::Budget {
-                    instructions: self.stats.instructions,
-                    address: pc,
-                });
-            }
             if let Some(stop) = self.breakpoint_hit(pc) {
                 return Err(stop);
             }
@@ -144,19 +136,21 @@ impl Cpu {
                         pc = address;
                         continue;
                     }
-                    if is_return_instruction(&instruction) {
-                        // A return only pops the interpreter's call stack when it really
-                        // targets the recorded return site. `ldr pc, [table]` and `pop {pc}`
-                        // are also used as jump tables/tail calls, and popping for those
-                        // would desynchronise the stack.
-                        let aligned = target & !1;
-                        if let Some(&top) = calls.last() {
-                            if (top & !1) == aligned {
-                                calls.pop();
-                                pc = top & !1;
-                                continue;
-                            }
+                    // Any jump that lands on the recorded return address is the interpreted
+                    // routine returning, even when the address came through `pop {r0}; bx r0`
+                    // or `ldr pc` instead of `bx lr`. Compiled Thumb epilogues use all three,
+                    // and only popping on the `bx lr` form leaks one call frame per call.
+                    let aligned = target & !1;
+                    if let Some(&top) = calls.last() {
+                        if (top & !1) == aligned {
+                            calls.pop();
+                            pc = top & !1;
+                            continue;
                         }
+                    }
+                    if is_return_instruction(&instruction) {
+                        // A return that does not target the interpreter's recorded site (a
+                        // tail call, a jump table or a return into native code).
                         if !is_code_address(aligned) {
                             return Err(self.fault(pc, "interpreted return left the mapped image"));
                         }
@@ -713,4 +707,60 @@ const fn is_logical(op: AluOp) -> bool {
         op,
         AluOp::And | AluOp::Eor | AluOp::Orr | AluOp::Bic | AluOp::Mov | AluOp::Mvn
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InterpretOutcome;
+    use crate::cpu::{Cpu, IRQ_RETURN_SENTINEL};
+
+    /// Thumb `bl pc -> target` (ARMv4T interworking-compatible encoding).
+    fn thumb_bl(pc: u32, target: u32) -> [u16; 2] {
+        let offset = target.wrapping_sub(pc.wrapping_add(4));
+        let s = (offset >> 24) & 1;
+        let i1 = (offset >> 23) & 1;
+        let i2 = (offset >> 22) & 1;
+        let imm10 = (offset >> 12) & 0x3FF;
+        let imm11 = (offset >> 1) & 0x7FF;
+        let j1 = u32::from(i1 ^ s == 0);
+        let j2 = u32::from(i2 ^ s == 0);
+        [
+            (0xF000 | (s << 10) | imm10) as u16,
+            (0xF800 | (j1 << 13) | (j2 << 11) | imm11) as u16,
+        ]
+    }
+
+    #[test]
+    fn pop_r0_bx_r0_returns_do_not_leak_call_frames() {
+        let mut cpu = Cpu::new(vec![0; 0x10000]);
+        cpu.regs[13] = 0x0300_7F00; // a real stack in IWRAM
+        cpu.regs[14] = IRQ_RETURN_SENTINEL;
+
+        let caller = 0x0200_0100u32;
+        let callee = 0x0200_2000u32;
+        cpu.write16(caller, 0xB500); // push {lr}
+        let mut pc = caller + 2;
+        // More calls than INTERPRET_DEPTH: each one must pop its frame, or the
+        // interpreter aborts with "call depth exceeded".
+        for _ in 0..1100 {
+            let [first, second] = thumb_bl(pc, callee);
+            cpu.write16(pc, first);
+            cpu.write16(pc + 2, second);
+            pc += 4;
+        }
+        cpu.write16(pc, 0xBD00); // pop {pc}
+
+        cpu.write16(callee, 0xB500); // push {lr}
+        cpu.write16(callee + 2, 0xBC01); // pop {r0}
+        cpu.write16(callee + 4, 0x4700); // bx r0
+
+        let outcome = cpu.interpret(caller | 1, true).expect("no depth fault");
+        assert!(matches!(
+            outcome,
+            InterpretOutcome::Jump {
+                address: IRQ_RETURN_SENTINEL,
+                ..
+            }
+        ));
+    }
 }

@@ -275,18 +275,29 @@ stop: breakpoint at 0x080008AC after 903 035 blocks / 2 942 288 instructions
 0 faults, 0 unresolved destinations
 ```
 
-Known M6 work: after the Flash save library's interpreted path tail-jumps into the game's main
-loop, the interpreter keeps running the main loop (it services interrupts and produces frames,
-and it is what renders the acceptance frame) until its per-call depth limit is reached. Closing
-that path — resolving the tail-jump target statically or compiling RAM copies — is required
-before a long playable session.
+Known M6 follow-up (addressed by the M6 continuous-run work): the Flash save library's
+interpreted path still runs the main loop inside the fallback. It used to leak one call frame
+for every Thumb `pop {r0}; bx r0` epilogue and cap a fallback call at 4M instructions, so a
+long session aborted after a few seconds. Any control transfer to the recorded return address
+now pops the interpreter's call stack, the per-call cap is gone, and a bounded run is controlled
+by the instruction budget or the frame observer. The main loop still runs interpreted; promoting
+it to recompiled code is a performance task, not a correctness one.
 
-## M6 — Playable · **planned**
+## M6 — Playable · **in progress**
 
 Title screen → intro → new game → Littleroot Town → first battle. Flash 1 Mbit save with the
 SII clock emulated and a portable `.sav`.
 
 Acceptance: a ten-minute session without a crash, save and reload.
+
+Progress:
+
+* **Continuous execution unblocked.** `crates/emerald-gen/tests/m6_continuous.rs` streams
+  frames instead of collecting them: 600 frames by default (79 s in a debug build) and 10 000
+  frames behind `--ignored` (1 351 s). Both end on frame 10 001 / 601 with the same copyright
+  hash and zero faults. The game idles there because no input is injected yet.
+* Next: `KEYINPUT`/`KEYCNT` input API and scripted presses to pass the copyright screen, then
+  the player frontend, Flash save/load and the SII clock.
 
 ## M7 — Polish · **planned**
 
@@ -314,7 +325,7 @@ states, profiling to 60 fps with margin, cross-platform packaging.
 | Risk | Mitigation |
 | --- | --- |
 | Indirect dispatch leaves holes | Runtime dispatch + interpreter fallback with per-address counters; close holes milestone by milestone |
-| Interpreted tail jump keeps the game loop in the fallback; long runs hit its depth limit | M6: resolve the tail-jump target statically or compile RAM blobs at their destination; the M5 acceptance stops at the first real frame |
+| Interpreted tail jump keeps the game loop in the fallback; long runs are slow | Returns to the recorded site now pop correctly and long runs no longer abort; promoting the loop to recompiled code remains a performance task |
 | Code copied to RAM at runtime | Detect copies into executable regions (M3), recompile the blob or interpret it |
 | Literal pools decoded as code | Reachability-first traversal, ambiguity reported as data, explicit suspect list |
 | RTC/Flash modelled wrong | Both are exercised by the game's own save and daily-event code; test with save/reload and clock roll-over |

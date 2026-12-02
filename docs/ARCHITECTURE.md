@@ -159,8 +159,12 @@ reproducible and cacheable.
   call stack. It exists for three cases: RAM blobs copied at runtime, destinations the
   analyser could not resolve, and the IWRAM copy of the interrupt dispatcher. It returns
   `Return` or `Jump { address, thumb }`; the generated dispatcher then decides whether the
-  jump lands in recompiled code, on a return address, or back in the interpreter. Every
-  entry and call is counted.
+  jump lands in recompiled code, on a return address, or back in the interpreter. A jump is
+  treated as a return when its destination matches the recorded return address, regardless of
+  the instruction form (`bx lr`, `pop {r0}; bx r0`, `pop {pc}`, `ldr pc`), so compiled Thumb
+  epilogues pop exactly one frame. There is no per-call instruction cap: a fallback call can be
+  the game's main loop, which legitimately never returns; callers bound a run with the
+  instruction budget or the frame observer. Every entry and call is counted.
 * **Machine bootstrap.** `armerald-rt` provides the bus (`crates/armerald-rt/src/bus.rs`),
   CPU and banks (`cpu.rs`), flag primitives (`flags.rs`), SWI HLE (`bios.rs`), the PPU
   (`ppu.rs`) and the exception entry/return used when an interrupt is taken. The bus owns the
