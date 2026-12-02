@@ -5,6 +5,11 @@
 //! fallback must not cap a legitimate game loop. This test runs the real image for hundreds
 //! of frames and, behind `--ignored`, for ten thousand frames.
 //!
+//! After the ARM/Thumb interworking fix the boot sequence advances into the title/intro
+//! screens on its own, with no input: the old "copyright hash stays frozen" assertion is no
+//! longer valid. The test asserts continuous progress (non-blank frames) and leaves exact
+//! frame hashes to the M5 first-frame acceptance.
+//!
 //! It skips when no dump is available, so CI never needs the copyrighted image.
 
 use std::collections::BTreeSet;
@@ -21,8 +26,6 @@ const STRESS_FRAMES: u64 = 10_000;
 /// Instruction budgets that leave a wide margin over the measured runs.
 const DEFAULT_BUDGET: u64 = 100_000_000;
 const STRESS_BUDGET: u64 = 800_000_000;
-/// The copyright screen stays on screen while no input is pressed.
-const COPYRIGHT_HASH: u64 = 0x6b7a_f8a9_8338_1260;
 
 /// Last observed frame: index, pixel hash and distinct colours.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,8 +108,10 @@ fn the_game_runs_continuously() {
         last.index, last.hash, last.colours
     );
     assert!(last.index > DEFAULT_FRAMES);
-    assert_eq!(last.hash, COPYRIGHT_HASH, "the idle screen changed");
-    assert_eq!(last.colours, 5);
+    assert!(
+        last.colours > 1,
+        "the game rendered a blank screen instead of its boot/title sequence"
+    );
 }
 
 #[test]
@@ -121,6 +126,8 @@ fn ten_thousand_frames() {
         last.index, last.hash, last.colours
     );
     assert!(last.index > STRESS_FRAMES);
-    assert_eq!(last.hash, COPYRIGHT_HASH);
-    assert_eq!(last.colours, 5);
+    assert!(
+        last.colours > 1,
+        "the game rendered a blank screen instead of its boot/title sequence"
+    );
 }

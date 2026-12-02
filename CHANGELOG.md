@@ -8,16 +8,25 @@ All notable changes to this project are documented here. The format follows
 
 Milestones M2–M6 are in this section: the decoder covers the whole ARMv4T instruction set, the
 analyzer turns the image into a function graph plus a coverage report, the code generator plus
-runtime recompile and boot the cartridge, the runtime renders the first real frame, and M6 has
-started with continuous execution past the boot loop. Measured acceptance runs are in
-`docs/ROADMAP.md`.
+runtime recompile and boot the cartridge, the runtime renders the first real frame, and M6 now
+runs the game continuously and accepts scripted input past the boot screen. Measured
+acceptance runs are in `docs/ROADMAP.md`.
 
 ### Added
 
+- **M6 input API and player.** `KEYINPUT`/`KEYCNT` are modelled (active-low register, IRQ
+  enable and AND/OR mode, keypad IRQ 12); `Runtime::set_keypad` and `set_keypad_source` expose
+  an active-high keypad, and `armerald-player` presents the framebuffer in a `minifb` window
+  with a keyboard mapping. The game runs on a worker thread so the generated native call stack
+  is never suspended mid-frame.
+- **M6 input acceptance** (`crates/emerald-gen/tests/m6_input.rs`): 200 idle frames, an
+  8-frame Start press and 180 more frames, all fault-free; the frame hash changes and the
+  title/intro screen grows from 19 to 30 colours.
 - **M6 continuous-run regression** (`crates/emerald-gen/tests/m6_continuous.rs`): boots the
-  cartridge and streams 600 frames by default (79 s in a debug build), with a `--ignored`
-  ten-thousand-frame stress run (1 351 s) that asserts the last observed frame and hash. It is
-  the regression for the interpreter call-stack leak below and skips without a dump.
+  cartridge and streams 600 frames by default (130 s in a debug build, last hash
+  `7fc65d7ed479e813`, 22 colours), with a `--ignored` ten-thousand-frame stress run (1 983 s,
+  last hash `b6ac157dd502ed10`, 20 colours). It is the regression for the interpreter
+  call-stack leak below and skips without a dump.
 - **Hardware runtime (`armerald-rt`), the M5 display and peripheral model.**
   - `ppu.rs`: modes 0–5, text and affine backgrounds (all screen sizes, scroll, flips, wrap,
     mosaic), bitmap modes 3/4/5 with the BG2 affine transform, 128 OBJ sprites (normal,
@@ -43,6 +52,13 @@ started with continuous execution past the boot loop. Measured acceptance runs a
 
 ### Changed
 
+- The interpreter now interworks on every PC load (`bx`, `pop {pc}`, `ldr pc`, `ldm {pc}`),
+  selects ARM/Thumb from bit 0, and keeps `CPSR.T` in sync with its local mode. This fixes the
+  sound engine returning to Thumb callers in ARM state and executing a literal pool as code.
+- `Cpu::service_interrupts` preserves the interrupted `r0–r3`, `r12` and `lr` around the
+  game's IRQ dispatcher, matching the BIOS vector that the runtime bypasses.
+- The generated `entry` function resumes at `cpu.pc` instead of restarting the cartridge on
+  every call; `CODEGEN_VERSION` is 14, so existing generated modules are rebuilt.
 - `Runtime` now owns the `Cpu`/`Bus` and boots from the cartridge bytes; the generated module
   installs `is_recompiled`/`is_return_address` checks so the interpreter fallback can tell a
   native return from a return inside interpreted code.

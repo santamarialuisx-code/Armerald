@@ -163,6 +163,8 @@ pub struct Cpu {
     irq_handler: Option<fn(&mut Cpu) -> Step>,
     /// Called once per completed frame while set.
     frame_observer: FrameObserver,
+    /// Optional host keypad source, sampled once per completed frame.
+    keypad_source: Option<std::sync::Arc<std::sync::atomic::AtomicU16>>,
     /// Generated-code knowledge used by the interpreter fallback.
     code_checks: CodeChecks,
     /// Prevents an interrupt from being taken while one is already being serviced.
@@ -194,6 +196,7 @@ impl Cpu {
             last_bios: None,
             irq_handler: None,
             frame_observer: FrameObserver(None),
+            keypad_source: None,
             code_checks: CodeChecks::default(),
             servicing_irq: false,
             budget: None,
@@ -218,6 +221,25 @@ impl Cpu {
     /// Stops recording the block trace.
     pub fn stop_trace(&mut self) {
         self.trace = None;
+    }
+
+    /// Sets the pressed keys (active-high, see [`crate::KEY_A`] and friends).
+    pub fn set_keypad(&mut self, pressed: u16) {
+        self.bus.set_keypad(pressed);
+    }
+
+    /// Installs a host keypad source, sampled once per completed frame.
+    ///
+    /// The frontend updates the atomic from its event loop; the runtime applies it between
+    /// frames, where applying input cannot race with instruction execution.
+    pub fn set_keypad_source(&mut self, source: std::sync::Arc<std::sync::atomic::AtomicU16>) {
+        self.keypad_source = Some(source);
+    }
+
+    /// Keys currently pressed, in the active-high input form.
+    #[must_use]
+    pub const fn pressed_keys(&self) -> u16 {
+        self.bus.pressed_keys()
     }
 
     /// Sets an instruction budget; the next `advance` past it returns [`Stop::Budget`].
@@ -324,6 +346,18 @@ impl Cpu {
         }
 
         self.stats.interrupts += 1;
+        // The BIOS IRQ vector saves r0-r3/r12/lr around the user handler. We call the user
+        // handler directly, so the runtime has to preserve the interrupted registers itself;
+        // otherwise a handler that does not save them (the game's dispatcher only saves its
+        // own SPSR/IE/IF/IO values) resumes the interrupted code with clobbered registers.
+        let interrupted = [
+            self.regs[0],
+            self.regs[1],
+            self.regs[2],
+            self.regs[3],
+            self.regs[12],
+            self.regs[14],
+        ];
         let saved = self.cpsr;
         self.write_cpsr(0b0001, MODE_IRQ | 0x80);
         self.write_spsr(0b1111, saved);
@@ -336,6 +370,9 @@ impl Cpu {
         } else if self.mode() != (saved & 0x1F) {
             self.write_cpsr(0b1001, saved);
         }
+        self.regs[0..4].copy_from_slice(&interrupted[0..4]);
+        self.regs[12] = interrupted[4];
+        self.regs[14] = interrupted[5];
         result
     }
 
@@ -358,6 +395,21 @@ impl Cpu {
     #[must_use]
     pub const fn mode(&self) -> u32 {
         self.cpsr & 0x1F
+    }
+
+    /// Whether the CPU is executing Thumb instructions.
+    #[must_use]
+    pub const fn is_thumb(&self) -> bool {
+        self.cpsr & 0x20 != 0
+    }
+
+    /// Updates the `CPSR.T` bit from the interpreter's current instruction set.
+    pub(crate) fn set_thumb(&mut self, thumb: bool) {
+        if thumb {
+            self.cpsr |= 0x20;
+        } else {
+            self.cpsr &= !0x20;
+        }
     }
 
     /// Whether the carry flag is set.
@@ -623,6 +675,12 @@ impl Cpu {
 
     /// Hands a completed frame to the observer, if any.
     fn deliver_frame(&mut self) -> Step {
+        if let Some(source) = &self.keypad_source {
+            let pressed = source.load(std::sync::atomic::Ordering::Relaxed);
+            if pressed != self.bus.pressed_keys() {
+                self.bus.set_keypad(pressed);
+            }
+        }
         if let Some(index) = self.bus.take_frame() {
             if let Some(mut observer) = self.frame_observer.0.take() {
                 let frame = Frame {
@@ -770,11 +828,24 @@ mod tests {
         fn handler(cpu: &mut Cpu) -> super::Step {
             assert_eq!(cpu.mode(), MODE_IRQ);
             cpu.regs[4] = 0x1234;
+            // Deliberately clobber the registers the BIOS vector would preserve.
+            cpu.regs[0] = 0xDEAD_0000;
+            cpu.regs[1] = 0xDEAD_0001;
+            cpu.regs[2] = 0xDEAD_0002;
+            cpu.regs[3] = 0xDEAD_0003;
+            cpu.regs[12] = 0xDEAD_000C;
+            cpu.regs[14] = 0xDEAD_000E;
             cpu.stats.instructions += 1;
             Ok(())
         }
 
         let mut cpu = cpu();
+        cpu.regs[0] = 0x1111_0000;
+        cpu.regs[1] = 0x1111_0001;
+        cpu.regs[2] = 0x1111_0002;
+        cpu.regs[3] = 0x1111_0003;
+        cpu.regs[12] = 0x1111_000C;
+        cpu.regs[14] = 0x1111_000E;
         cpu.set_irq_handler(handler);
         cpu.write16(0x0400_0208, 1); // IME
         cpu.write16(0x0400_0200, 1); // IE: VBlank
@@ -791,5 +862,11 @@ mod tests {
         assert_eq!(cpu.regs[4], 0x1234, "handler ran");
         assert_eq!(cpu.mode(), before & 0x1F, "mode restored");
         assert_eq!(cpu.cpsr & 0x1F, before & 0x1F);
+        assert_eq!(cpu.regs[0], 0x1111_0000, "r0 preserved");
+        assert_eq!(cpu.regs[1], 0x1111_0001, "r1 preserved");
+        assert_eq!(cpu.regs[2], 0x1111_0002, "r2 preserved");
+        assert_eq!(cpu.regs[3], 0x1111_0003, "r3 preserved");
+        assert_eq!(cpu.regs[12], 0x1111_000C, "r12 preserved");
+        assert_eq!(cpu.regs[14], 0x1111_000E, "lr preserved");
     }
 }

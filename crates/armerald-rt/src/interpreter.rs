@@ -65,8 +65,14 @@ impl Cpu {
     /// # Errors
     ///
     /// Returns a stop when the code executes a `Halt`-class BIOS call, hits an undefined
-    /// encoding, runs out of the per-call instruction budget, or asks for the coprocessor.
+    /// encoding, or asks for the coprocessor.
     pub fn interpret(&mut self, target: u32, thumb_hint: bool) -> Result<InterpretOutcome, Stop> {
+        if !is_code_address(target & !1) {
+            return Err(self.fault(target, "interpreter entered unmapped memory"));
+        }
+        if (target & !1) < 0x0000_4000 {
+            return Err(self.fault(target, "interpreter entered the BIOS area"));
+        }
         self.stats.interpreter_calls += 1;
         self.last_interpreted.clear();
         self.interpret_entries.push_back(target);
@@ -78,10 +84,14 @@ impl Cpu {
         } else {
             Mode::Arm
         };
+        self.set_thumb(mode == Mode::Thumb);
         let mut pc = target & !1;
         let mut calls: Vec<u32> = Vec::new();
         let mut irq_check = 0u32;
         loop {
+            if !is_code_address(pc) {
+                return Err(self.fault(pc, "interpreter pc left the mapped image"));
+            }
             if let Some(stop) = self.breakpoint_hit(pc) {
                 return Err(stop);
             }
@@ -90,6 +100,11 @@ impl Cpu {
                 irq_check = 0;
                 self.pc = pc;
                 self.service_interrupts()?;
+                mode = if self.is_thumb() {
+                    Mode::Thumb
+                } else {
+                    Mode::Arm
+                };
             }
             self.pc = pc;
             self.stats.interpreted += 1;
@@ -128,6 +143,9 @@ impl Cpu {
                     if !is_code_address(address) {
                         return Err(self.fault(pc, "interpreted branch left the mapped image"));
                     }
+                    if address < 0x0000_4000 {
+                        return Err(self.fault(pc, "interpreted jump into unsupported BIOS code"));
+                    }
                     if matches!(instruction.op, Op::Branch { link: true, .. }) {
                         if calls.len() >= INTERPRET_DEPTH {
                             return Err(self.fault(pc, "interpreter call depth exceeded"));
@@ -136,6 +154,21 @@ impl Cpu {
                         pc = address;
                         continue;
                     }
+                    // Loads and `bx` interwork through bit 0 of the destination; plain
+                    // branches and `mov pc, rN` do not. The sound engine mixes ARM and Thumb
+                    // and returns through `pop {pc}` with bit 0 set, so keeping the old mode
+                    // there executes the Thumb caller as ARM and lands in literal pools.
+                    let interworks = exchange || pc_load_interworks(&instruction);
+                    let next_mode = if interworks {
+                        if target & 1 != 0 {
+                            Mode::Thumb
+                        } else {
+                            Mode::Arm
+                        }
+                    } else {
+                        mode
+                    };
+                    self.set_thumb(next_mode == Mode::Thumb);
                     // Any jump that lands on the recorded return address is the interpreted
                     // routine returning, even when the address came through `pop {r0}; bx r0`
                     // or `ldr pc` instead of `bx lr`. Compiled Thumb epilogues use all three,
@@ -144,6 +177,7 @@ impl Cpu {
                     if let Some(&top) = calls.last() {
                         if (top & !1) == aligned {
                             calls.pop();
+                            mode = next_mode;
                             pc = top & !1;
                             continue;
                         }
@@ -157,11 +191,7 @@ impl Cpu {
                         if self.resumes_natively(aligned) {
                             return Ok(InterpretOutcome::Jump {
                                 address: target,
-                                thumb: if exchange {
-                                    target & 1 != 0
-                                } else {
-                                    mode == Mode::Thumb
-                                },
+                                thumb: next_mode == Mode::Thumb,
                             });
                         }
                         // A return inside the interpreted handler chain, such as the IWRAM
@@ -169,27 +199,10 @@ impl Cpu {
                         // `bx lr` back: stay in this interpreter context instead of
                         // unwinding to the generated dispatcher, which would restart the
                         // handler with a fresh interpreter state and recurse.
-                        mode = if exchange {
-                            if target & 1 != 0 {
-                                Mode::Thumb
-                            } else {
-                                Mode::Arm
-                            }
-                        } else {
-                            mode
-                        };
+                        mode = next_mode;
                         pc = aligned;
                         continue;
                     }
-                    let next_mode = if exchange {
-                        if target & 1 != 0 {
-                            Mode::Thumb
-                        } else {
-                            Mode::Arm
-                        }
-                    } else {
-                        mode
-                    };
                     mode = next_mode;
                     pc = address;
                 }
@@ -684,6 +697,22 @@ fn is_return_instruction(instruction: &Instruction) -> bool {
     }
 }
 
+/// Whether this instruction writes PC from memory or `bx` and therefore interworks.
+///
+/// On the ARM7TDMI, `bx`, `ldr pc`, `ldrh pc` and `pop`/`ldm` with PC switch instruction set
+/// according to bit 0 of the loaded value; immediate branches and `mov pc, rN` do not.
+fn pc_load_interworks(instruction: &Instruction) -> bool {
+    match instruction.op {
+        Op::BranchExchange { .. } => true,
+        Op::SingleTransfer(transfer) => transfer.load && transfer.rd == Reg::PC,
+        Op::HalfwordTransfer(transfer) => transfer.load && transfer.rd == Reg::PC,
+        Op::BlockTransfer(transfer) => {
+            transfer.load && transfer.registers & (1 << Reg::PC.index()) != 0
+        }
+        _ => false,
+    }
+}
+
 /// PC value visible to an instruction, including the pipeline offset.
 fn pipeline_pc(pc: u32, mode: Mode) -> u32 {
     match mode {
@@ -762,5 +791,35 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn pc_loads_interwork_and_plain_branches_do_not() {
+        use super::pc_load_interworks;
+        use armerald_arm::{Mode, decode};
+
+        let arm_pop = decode(Mode::Arm, &0xE8BD_8000u32.to_le_bytes(), 0)
+            .expect("ARM pop {pc}")
+            .instruction;
+        assert!(pc_load_interworks(&arm_pop), "pop {{pc}} interworks");
+        let arm_mov = decode(Mode::Arm, &0xE1A0_F00Eu32.to_le_bytes(), 0)
+            .expect("ARM mov pc, lr")
+            .instruction;
+        assert!(!pc_load_interworks(&arm_mov), "mov pc does not interwork");
+
+        let thumb_pop = decode(Mode::Thumb, &0xBD00u16.to_le_bytes(), 0)
+            .expect("Thumb pop {pc}")
+            .instruction;
+        assert!(
+            pc_load_interworks(&thumb_pop),
+            "Thumb pop {{pc}} interworks"
+        );
+        let thumb_branch = decode(Mode::Thumb, &0xE000u16.to_le_bytes(), 0)
+            .expect("Thumb b")
+            .instruction;
+        assert!(
+            !pc_load_interworks(&thumb_branch),
+            "plain branch keeps state"
+        );
     }
 }
