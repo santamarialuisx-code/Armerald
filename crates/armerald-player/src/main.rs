@@ -12,9 +12,11 @@
 //! S = R. An Xbox-style gamepad is optional: left stick/d-pad, A/B, Start/Back and LB/RB map
 //! to the same buttons.
 
+use std::fs::OpenOptions;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -41,6 +43,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .map(PathBuf::from)
         .or_else(|| rom_path.as_ref().map(|path| path.with_extension("sav")));
     let rtc_path = save_path.as_ref().map(|path| path.with_extension("rtc"));
+    let crash_path = save_path.as_ref().map_or_else(
+        || PathBuf::from("armerald-crash.log"),
+        |path| path.with_extension("crash.log"),
+    );
+    install_crash_hook(crash_path.clone());
     let rtc_seed = rtc_path
         .as_ref()
         .and_then(|path| read_rtc(path))
@@ -58,13 +65,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rom = rom.bytes().to_vec();
     let input = Arc::new(AtomicU16::new(0));
     let running = Arc::new(AtomicBool::new(true));
+    let last_frame = Arc::new(AtomicU64::new(0));
     let worker_input = Arc::clone(&input);
     let worker_running = Arc::clone(&running);
+    let worker_last_frame = Arc::clone(&last_frame);
     let (frame_sender, frame_receiver) = mpsc::sync_channel::<OwnedFrame>(1);
     let (error_sender, error_receiver) = mpsc::channel::<String>();
     let (done_sender, done_receiver) = mpsc::channel::<()>();
 
-    let worker = thread::spawn(move || {
+    let worker = thread::Builder::new()
+        .name("armerald-emulator".to_owned())
+        // Generated native calls can nest more deeply than the game's main-loop tests do; the
+        // battle transition was the first scene to exhaust the default 2 MiB worker stack.
+        .stack_size(32 * 1024 * 1024)
+        .spawn(move || {
         let mut runtime = Runtime::boot(rom, config);
         runtime.set_keypad_source(worker_input);
         let exit_after = std::env::var("ARMERALD_EXIT_AFTER_FRAMES")
@@ -103,6 +117,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 return armerald_rt::FrameControl::Stop;
             }
             observed += 1;
+            worker_last_frame.store(frame.index, Ordering::Relaxed);
             let owned = OwnedFrame {
                 index: frame.index,
                 width: frame.width,
@@ -145,11 +160,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         if let Err(stop) = result {
             if !matches!(stop, Stop::Frame { .. }) {
+                let last_frame = last_frame.load(Ordering::Relaxed);
+                let pc = runtime.cpu().regs[15];
+                let message = format!(
+                    "game stopped after frame {last_frame} at pc {pc:#010X}: {stop}\n\
+                     registers: {:#010X?}\n",
+                    runtime.cpu().regs
+                );
+                eprintln!("{message}");
+                append_log(&crash_path, &message);
                 let _ = error_sender.send(stop.to_string());
             }
         }
         let _ = done_sender.send(());
-    });
+    })?;
 
     let mut window = Window::new(
         "Armerald",
@@ -243,6 +267,23 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     running.store(false, Ordering::Relaxed);
     worker.join().expect("the emulator worker panicked");
     Ok(())
+}
+
+/// Appends a diagnostic line to the crash log next to the save.
+fn append_log(path: &Path, message: &str) {
+    if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "{message}");
+    }
+}
+
+/// Records panics (including a worker-thread panic) in the crash log.
+fn install_crash_hook(path: PathBuf) {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let message = format!("panic: {info}");
+        append_log(&path, &message);
+        default_hook(info);
+    }));
 }
 
 /// Reads the 8-byte little-endian Unix timestamp stored next to a save.
