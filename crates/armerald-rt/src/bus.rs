@@ -18,7 +18,9 @@ use armerald_hw::Region;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::ppu::{CYCLES_PER_LINE, Color, HBLANK_START_CYCLE, LINES_PER_FRAME, Ppu, VISIBLE_LINES};
+use crate::ppu::{
+    CYCLES_PER_LINE, Color, DisplayFrame, HBLANK_START_CYCLE, LINES_PER_FRAME, Ppu, VISIBLE_LINES,
+};
 use crate::rtc::SiiRtc;
 
 /// Size of the 1 Mbit Flash save media.
@@ -256,6 +258,62 @@ impl Bus {
     #[must_use]
     pub fn framebuffer(&self) -> &[Color] {
         self.ppu.framebuffer()
+    }
+
+    /// Captures the display inputs for a native renderer.
+    #[must_use]
+    pub fn display_frame(&self) -> DisplayFrame<'_> {
+        let read = |offset: usize| u16::from_le_bytes([self.io[offset], self.io[offset + 1]]);
+        let signed_reference = |background: usize, axis: usize| {
+            let low = u32::from(self.ppu.read_affine_reference(background, axis, false));
+            let high =
+                u32::from(self.ppu.read_affine_reference(background, axis, true) & 0x0FFF) << 16;
+            let signed = if high & 0x0800_0000 != 0 {
+                (high | 0xF000_0000) as i32
+            } else {
+                high as i32
+            };
+            (signed & !0xFFFF) | low as i32
+        };
+        DisplayFrame {
+            dispcnt: read(0x00),
+            bgcnt: [read(0x08), read(0x0A), read(0x0C), read(0x0E)],
+            bg_offset: [
+                [read(0x10), read(0x12)],
+                [read(0x14), read(0x16)],
+                [read(0x18), read(0x1A)],
+                [read(0x1C), read(0x1E)],
+            ],
+            bg_affine: [
+                [
+                    read(0x20) as i16,
+                    read(0x22) as i16,
+                    read(0x24) as i16,
+                    read(0x26) as i16,
+                ],
+                [
+                    read(0x30) as i16,
+                    read(0x32) as i16,
+                    read(0x34) as i16,
+                    read(0x36) as i16,
+                ],
+            ],
+            bg_reference: [
+                [signed_reference(0, 0), signed_reference(0, 1)],
+                [signed_reference(1, 0), signed_reference(1, 1)],
+            ],
+            bldcnt: read(0x50),
+            bldalpha: read(0x52),
+            bldy: read(0x54),
+            mosaic: read(0x4C),
+            window_ranges: [read(0x40), read(0x42), read(0x44), read(0x46)],
+            winin: read(0x48),
+            winout: read(0x4A),
+            palette: &self.palette,
+            vram: &self.vram,
+            oam: &self.oam,
+            reference: self.framebuffer(),
+        }
     }
 
     /// The PPU that produced the framebuffer.
