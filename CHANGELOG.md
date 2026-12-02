@@ -84,6 +84,13 @@ acceptance runs are in `docs/ROADMAP.md`.
 
 ### Fixed
 
+- **PPU title-screen graphics.** Two OAM/affine decoding bugs corrupted the Pokémon logo and
+  left parts of the title invisible. OAM `attr0` bit 13 selects 256-colour tiles and bit 12
+  enables mosaic, but the renderer tested bit 12 for 256 colours and bit 11 for mosaic, so the
+  256-colour logo sprites were fetched with 16-colour tiles. Affine backgrounds also read
+  their tile map with the text-background block layout instead of the linear
+  `tile_y * tiles_per_row + tile_x` map required by affine layers. The title screen now renders
+  correctly, with unit tests for both cases.
 - **`CpuSet`/`CpuFastSet` control bits were inverted.** GBATEK assigns bit 26 to the 32-bit
   transfer type and bit 24 to the fixed-source (fill) flag; the runtime had them the other way
   around. The sound driver's 2 KiB IWRAM copy of `SoundMainRAM` was therefore a fill and the
