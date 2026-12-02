@@ -1,6 +1,6 @@
 //! Minimal interactive player: opens the GBA framebuffer in a window and maps the keyboard
-//! to the emulated keypad. It is the manual-review frontend for M6; audio and gamepad support
-//! arrive in M7.
+//! and an optional Xbox-compatible controller to the emulated keypad. It is the manual-review
+//! frontend for M6; audio arrives in M7.
 //!
 //! ```powershell
 //! cargo run -p armerald-player -- "rom/Pokemon - Edicion Esmeralda (Spain).gba"
@@ -9,7 +9,8 @@
 //! A second argument selects the save file; by default the image's `.sav` next to the ROM is
 //! used. The RTC seed is stored in a `.rtc` sidecar next to it, so save/reload sessions keep
 //! the clock. Keys: arrows = d-pad, Z = A, X = B, Enter = Start, Backspace = Select, A = L,
-//! S = R.
+//! S = R. An Xbox-style gamepad is optional: left stick/d-pad, A/B, Start/Back and LB/RB map
+//! to the same buttons.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -18,11 +19,14 @@ use std::sync::mpsc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+mod gamepad;
+
 use armerald_rt::{
     KEY_A, KEY_B, KEY_DOWN, KEY_L, KEY_LEFT, KEY_R, KEY_RIGHT, KEY_SELECT, KEY_START, KEY_UP,
     OwnedFrame, Runtime, RuntimeConfig, SCREEN_HEIGHT, SCREEN_WIDTH, Stop,
 };
 use emerald_gen::{entry, load_cartridge_from};
+use gamepad::Gamepad;
 use minifb::{Key, Window, WindowOptions};
 
 /// Native window size: three times the GBA resolution.
@@ -157,6 +161,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         },
     )?;
     window.set_target_fps(60);
+    let gamepad = Gamepad::new();
     let mut buffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
     let mut title_at = Instant::now();
     let mut title_frames = 0u64;
@@ -198,6 +203,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if window.is_key_down(Key::S) {
             keys |= KEY_R;
         }
+        keys |= gamepad.keys();
         input.store(keys, Ordering::Relaxed);
 
         if let Ok(frame) = frame_receiver.try_recv() {
