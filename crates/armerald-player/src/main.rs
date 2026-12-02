@@ -16,7 +16,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use std::sync::mpsc;
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use armerald_rt::{
     KEY_A, KEY_B, KEY_DOWN, KEY_L, KEY_LEFT, KEY_R, KEY_RIGHT, KEY_SELECT, KEY_START, KEY_UP,
@@ -68,6 +68,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             .and_then(|value| value.parse::<u64>().ok())
             .filter(|frames| *frames > 0);
         let mut observed = 0u64;
+        // The GBA refreshes at 60 Hz. Emulation would otherwise run as fast as the host can
+        // execute it (the release build is ~70 fps), making the game run fast instead of at
+        // real time.
+        let frame_time = Duration::from_secs_f64(1.0 / 60.0);
+        let mut deadline = Instant::now();
         let observer_running = Arc::clone(&worker_running);
         let result = runtime.run_with(entry, move |frame| {
             if !observer_running.load(Ordering::Relaxed)
@@ -83,6 +88,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 pixels: frame.pixels.to_vec(),
             };
             let _ = frame_sender.try_send(owned);
+
+            deadline += frame_time;
+            let now = Instant::now();
+            if deadline > now {
+                thread::sleep(deadline - now);
+            } else if now.duration_since(deadline) > Duration::from_millis(250) {
+                // Do not spiral trying to catch up after the host stalled (window drag,
+                // debugger, sleep); resume from real time.
+                deadline = now;
+            }
             armerald_rt::FrameControl::Continue
         });
         let flash_changed = runtime.flash_dirty();
@@ -121,6 +136,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     )?;
     window.set_target_fps(60);
     let mut buffer = vec![0u32; SCREEN_WIDTH * SCREEN_HEIGHT];
+    let mut title_at = Instant::now();
+    let mut title_frames = 0u64;
+    let mut last_index = 0u64;
 
     while window.is_open() && !window.is_key_down(Key::Escape) {
         if done_receiver.try_recv().is_ok() {
@@ -160,6 +178,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         input.store(keys, Ordering::Relaxed);
 
         if let Ok(frame) = frame_receiver.try_recv() {
+            title_frames += 1;
+            last_index = frame.index;
             for (target, pixel) in buffer.iter_mut().zip(&frame.pixels) {
                 let red = u32::from(pixel & 0x1F) << 3;
                 let green = u32::from((pixel >> 5) & 0x1F) << 3;
@@ -171,6 +191,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             eprintln!("the game stopped: {error}");
             running.store(false, Ordering::Relaxed);
             break;
+        }
+        let title_elapsed = title_at.elapsed();
+        if title_elapsed >= Duration::from_secs(1) {
+            let fps = title_frames as f64 / title_elapsed.as_secs_f64();
+            window.set_title(&format!("Armerald - {fps:.1} fps | frame {last_index}"));
+            title_frames = 0;
+            title_at = Instant::now();
         }
         window.update_with_buffer(&buffer, SCREEN_WIDTH, SCREEN_HEIGHT)?;
     }
