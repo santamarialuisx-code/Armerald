@@ -14,6 +14,13 @@ acceptance runs are in `docs/ROADMAP.md`.
 
 ### Added
 
+- **Pixel-perfect native title frame and player integration.** The wgpu/WGSL backend now
+  reconstructs the title screen with **0 differing pixels** out of 38 400 against the software
+  PPU. Fixes include injecting the PPU's internal affine reference into the shader (the raw
+  I/O array does not store it), the correct `BLDCNT` target-bit mask, and the GBA's integer
+  5-bit alpha formula. The player now uses the native renderer by default and falls back per
+  frame for unsupported scenes; `ARMERALD_BACKEND=software` forces the old PPU. In a fresh
+  boot to frame 6000, 2697 frames were native and 3303 used the fallback.
 - **Native renderer foundation and first wgpu frame.** `Frame` now carries a `DisplayFrame`
   (display registers, affine state, effects, palette, VRAM, OAM and the software reference).
   The new `armerald-gfx` crate defines `FrameState`/`Renderer` and a Vulkan/wgpu backend whose

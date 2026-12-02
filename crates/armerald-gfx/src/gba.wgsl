@@ -54,6 +54,23 @@ fn bgr555(value: u32) -> vec4<f32> {
     return vec4<f32>(r, g, b, 1.0);
 }
 
+fn channel5(value: f32) -> u32 {
+    return u32(value * 255.0 / 8.0 + 0.5);
+}
+
+fn blend5(top: vec4<f32>, bottom: vec4<f32>, eva: u32, evb: u32) -> vec4<f32> {
+    let a = vec3<u32>(channel5(top.r), channel5(top.g), channel5(top.b));
+    let b = vec3<u32>(channel5(bottom.r), channel5(bottom.g), channel5(bottom.b));
+    let mixed = (a * eva + b * evb) >> vec3<u32>(4u);
+    let clamped = min(mixed, vec3<u32>(31u));
+    return vec4<f32>(
+        f32(clamped.x) * 8.0 / 255.0,
+        f32(clamped.y) * 8.0 / 255.0,
+        f32(clamped.z) * 8.0 / 255.0,
+        1.0,
+    );
+}
+
 struct Sample {
     color: vec4<f32>,
     priority: u32,
@@ -291,6 +308,16 @@ fn consider(candidate: Sample, top: ptr<function, Sample>, second: ptr<function,
     }
 }
 
+fn bldcnt_bit(rank: u32) -> u32 {
+    if rank == 0u {
+        return 1u << 4u; // OBJ
+    }
+    if rank >= 1u && rank <= 4u {
+        return 1u << (rank - 1u); // BG0..BG3
+    }
+    return 1u << 5u; // backdrop
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     let positions = array<vec2<f32>, 3>(
@@ -322,22 +349,32 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     var color = top.color;
     if top.semi {
         let alpha = read16(0x52u);
-        let eva = f32(alpha & 0x1Fu) / 16.0;
-        let evb = f32((alpha >> 8u) & 0x1Fu) / 16.0;
+        let eva = min(alpha & 0x1Fu, 16u);
+        let evb = min((alpha >> 8u) & 0x1Fu, 16u);
         let under = select(vec4<f32>(0.0, 0.0, 0.0, 1.0), second.color, second.valid);
-        color = vec4<f32>(top.color.rgb * eva + under.rgb * evb, 1.0);
+        color = blend5(top.color, under, eva, evb);
     }
     let bldcnt = read16(0x50u);
-    if (bldcnt & 0x0040u) != 0u && second.valid {
+    let effect = (bldcnt >> 6u) & 3u;
+    if effect == 1u {
         let alpha = read16(0x52u);
-        let eva = min(f32(alpha & 0x1Fu), 16.0) / 16.0;
-        let evb = min(f32((alpha >> 8u) & 0x1Fu), 16.0) / 16.0;
-        let layers = (bldcnt >> 8u) & 0x3Fu;
-        let top_bit = 1u << top.rank;
-        let second_bit = 1u << second.rank;
-        if (layers & top_bit) != 0u && (layers & second_bit) != 0u {
-            color = vec4<f32>(top.color.rgb * eva + second.color.rgb * evb, 1.0);
+        let eva = min(alpha & 0x1Fu, 16u);
+        let evb = min((alpha >> 8u) & 0x1Fu, 16u);
+        let first_targets = bldcnt & 0x3Fu;
+        let second_targets = (bldcnt >> 8u) & 0x3Fu;
+        var under = second.color;
+        var under_valid = second.valid;
+        if !under_valid && (second_targets & (1u << 5u)) != 0u {
+            under = textureLoad(palette_tex, vec2<i32>(0, 0), 0);
+            under_valid = true;
+        }
+        if under_valid
+            && (first_targets & bldcnt_bit(top.rank)) != 0u
+            && (second_targets & bldcnt_bit(second.rank)) != 0u
+        {
+            color = blend5(top.color, under, eva, evb);
         }
     }
     return color;
 }
+

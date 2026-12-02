@@ -166,21 +166,27 @@ mod imp {
 
         #[test]
         fn buttons_and_sticks_map_to_gba_keys() {
-            let mut pad = XInputGamepad::default();
-            pad.buttons = A | B | START | BACK | DPAD_LEFT;
+            let pad = XInputGamepad {
+                buttons: A | B | START | BACK | DPAD_LEFT,
+                ..XInputGamepad::default()
+            };
             assert_eq!(
                 map_buttons(pad),
                 KEY_A | KEY_B | KEY_START | KEY_SELECT | KEY_LEFT
             );
 
-            let mut pad = XInputGamepad::default();
-            pad.thumb_ly = 20_000;
-            pad.thumb_lx = -20_000;
+            let pad = XInputGamepad {
+                thumb_ly: 20_000,
+                thumb_lx: -20_000,
+                ..XInputGamepad::default()
+            };
             assert_eq!(map_buttons(pad), KEY_UP | KEY_LEFT);
 
-            let mut pad = XInputGamepad::default();
-            pad.buttons = LEFT_SHOULDER | RIGHT_SHOULDER;
-            pad.left_trigger = 100;
+            let pad = XInputGamepad {
+                buttons: LEFT_SHOULDER | RIGHT_SHOULDER,
+                left_trigger: 100,
+                ..XInputGamepad::default()
+            };
             assert_eq!(map_buttons(pad), KEY_L | KEY_R);
         }
     }
