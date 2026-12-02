@@ -14,6 +14,7 @@ answers a different question.
 | Code emission | Does each lowering rule produce the intended Rust? | `crates/armerald-codegen/tests/emission.rs` |
 | Boot acceptance | Does the real generated module execute from the entry point without desynchronising? | `crates/emerald-gen/tests/boot.rs` |
 | First-frame acceptance (M5) | Does the PPU render the cartridge's first real frame, deterministically? | `crates/emerald-gen/tests/m5_frame.rs` |
+| Continuous execution (M6) | Does the game keep running after boot without an interpreter fault? | `crates/emerald-gen/tests/m6_continuous.rs` |
 | Public test ROMs | Does the decoder survive *other people's* code? | `crates/armerald-arm/tests/real_images.rs`, `test-roms/` |
 | Differential runs (M6+) | Does the emulated machine match a reference emulator? | planned |
 | Determinism | Same input, same frame hash? | `crates/emerald-gen/tests/m5_frame.rs` (two independent runs) |

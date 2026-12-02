@@ -6,13 +6,18 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
-Milestones M2, M3, M4 and M5 are in this section: the decoder covers the whole ARMv4T instruction
-set, the analyzer turns the image into a function graph plus a coverage report, the code
-generator plus runtime recompile and boot the cartridge, and the runtime now renders the first
-real frame. Measured acceptance runs are in `docs/ROADMAP.md`.
+Milestones M2–M6 are in this section: the decoder covers the whole ARMv4T instruction set, the
+analyzer turns the image into a function graph plus a coverage report, the code generator plus
+runtime recompile and boot the cartridge, the runtime renders the first real frame, and M6 has
+started with continuous execution past the boot loop. Measured acceptance runs are in
+`docs/ROADMAP.md`.
 
 ### Added
 
+- **M6 continuous-run regression** (`crates/emerald-gen/tests/m6_continuous.rs`): boots the
+  cartridge and streams 600 frames by default (79 s in a debug build), with a `--ignored`
+  ten-thousand-frame stress run (1 351 s) that asserts the last observed frame and hash. It is
+  the regression for the interpreter call-stack leak below and skips without a dump.
 - **Hardware runtime (`armerald-rt`), the M5 display and peripheral model.**
   - `ppu.rs`: modes 0–5, text and affine backgrounds (all screen sizes, scroll, flips, wrap,
     mosaic), bitmap modes 3/4/5 with the BG2 affine transform, 128 OBJ sprites (normal,
@@ -57,6 +62,13 @@ real frame. Measured acceptance runs are in `docs/ROADMAP.md`.
   around. The sound driver's 2 KiB IWRAM copy of `SoundMainRAM` was therefore a fill and the
   game crashed as soon as it called the copied routine. Both routines now follow the hardware
   and return the advanced source/destination registers.
+- **Interpreter call-stack leak.** The fallback only popped its call stack for `bx lr` and
+  PC-write returns, so Thumb epilogues such as `pop {r0}; bx r0` — which the game's main loop
+  uses everywhere — leaked one frame per call and aborted with `interpreter call depth
+  exceeded` after a few seconds. Any control transfer that lands on the recorded return
+  address now pops the stack. The 4M-instruction per-call cap was removed as well: the
+  interpreted main loop is legitimately long-lived, and callers bound it with the instruction
+  budget or the frame observer.
 - **BIOS wait calls now deliver frames.** `Halt`/`Stop`/`IntrWait`/`VBlankIntrWait` advance
   the display clock while the CPU is parked; completed frames now reach the frame observer
   (and can stop the run) instead of being dropped until the next executed instruction.
