@@ -310,10 +310,12 @@ Progress:
   key state with a `minifb` window, so the native call stack is never suspended mid-frame.
 * **Flash and RTC.** Flash 1 Mbit uses the `FLASH1M_V103` command set: read-ID, bank select,
   byte program, 4 KiB sector erase and chip erase, with a dirty flag and raw 128 KiB
-  `.sav` load/store (64 KiB images are mirrored into both banks). The SII S-3511A clock is
-  bit-banged on the cartridge GPIO port at `0x080000C4` (not the CPU I/O block): command bytes
-  MSB-first, data LSB-first, BCD year/month/day/weekday/hour/minute/second, status `0x40`
-  (24-hour mode), 3-wire `CS`/`SCK`/`SIO` timing. It advances with emulated cycles from
+  `.sav` load/store (64 KiB images are mirrored into both banks). The erase path accepts the
+  driver's second unlock sequence (`AA`/`55` after `80`), which the game emits before `30` or
+  `10`. The SII S-3511A clock is bit-banged on the cartridge GPIO port at `0x080000C4` (not
+  the CPU I/O block): command bytes MSB-first, data LSB-first, BCD
+  year/month/day/weekday/hour/minute/second, status `0x40` (24-hour mode), 3-wire
+  `CS`/`SCK`/`SIO` timing. It advances with emulated cycles from
   `RuntimeConfig::rtc_seed_unix`, so runs stay deterministic. `tests/m6_save_rtc.rs` boots the
   real image with a configured save, runs 200 frames, checks that the clock advanced, flushes
   the image and reloads it byte-for-byte.

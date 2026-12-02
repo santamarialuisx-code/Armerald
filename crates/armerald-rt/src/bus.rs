@@ -41,6 +41,10 @@ enum FlashCommand {
     Program,
     /// Waiting for the sector address after `0x80`+`0x30`.
     Erase,
+    /// The game's `FLASH1M_V103` driver writes a second unlock before the erase command.
+    EraseUnlock1,
+    /// Waiting for the erase command after the second unlock sequence.
+    EraseUnlock2,
 }
 
 /// Per-timer counters. The reload value and control bits live in the I/O array.
@@ -970,6 +974,15 @@ impl Bus {
         }
     }
 
+    /// Erases the 4 KiB sector containing `offset` in the selected bank.
+    fn erase_sector(&mut self, offset: usize) {
+        let index = self.flash_bank * FLASH_BANK_SIZE + (offset & (FLASH_BANK_SIZE - 1));
+        let sector = index & !0xFFF;
+        let end = (sector + 0x1000).min(self.flash.len());
+        self.flash[sector..end].fill(0xFF);
+        self.flash_dirty = true;
+    }
+
     fn write_flash(&mut self, offset: u32, value: u8) {
         let offset = offset as usize;
         // Only the two unlock addresses carry commands.
@@ -992,16 +1005,33 @@ impl Bus {
                 self.flash_command = FlashCommand::Idle;
             }
             FlashCommand::Erase => {
-                if value == 0x30 {
-                    let index =
-                        self.flash_bank * FLASH_BANK_SIZE + (offset & (FLASH_BANK_SIZE - 1));
-                    let sector = index & !0xFFF;
-                    let end = (sector + 0x1000).min(self.flash.len());
-                    self.flash[sector..end].fill(0xFF);
+                if command_address == 0x5555 && value == 0xAA {
+                    self.flash_command = FlashCommand::EraseUnlock1;
+                } else if value == 0x30 {
+                    self.erase_sector(offset);
+                    self.flash_command = FlashCommand::Idle;
                 } else if value == 0x10 {
                     self.flash.fill(0xFF);
+                    self.flash_dirty = true;
+                    self.flash_command = FlashCommand::Idle;
+                } else {
+                    self.flash_command = FlashCommand::Idle;
                 }
-                self.flash_dirty = true;
+            }
+            FlashCommand::EraseUnlock1 => {
+                self.flash_command = if command_address == 0x2AAA && value == 0x55 {
+                    FlashCommand::EraseUnlock2
+                } else {
+                    FlashCommand::Idle
+                };
+            }
+            FlashCommand::EraseUnlock2 => {
+                if value == 0x30 {
+                    self.erase_sector(offset);
+                } else if value == 0x10 {
+                    self.flash.fill(0xFF);
+                    self.flash_dirty = true;
+                }
                 self.flash_command = FlashCommand::Idle;
             }
             FlashCommand::Unlock1 => {
@@ -1607,21 +1637,34 @@ mod tests {
 
     #[test]
     fn flash_erases_sectors_and_loads_save_images() {
-        let mut bus = bus();
-        flash_unlock(&mut bus);
-        bus.write8(0x0E00_5555, 0x80);
-        bus.write8(0x0E00_1000, 0x30);
-        assert_eq!(bus.read8(0x0E00_1000), 0xFF);
+        let mut sector = bus();
+        flash_unlock(&mut sector);
+        sector.write8(0x0E00_5555, 0xA0);
+        sector.write8(0x0E00_1234, 0x7F);
+        assert_eq!(sector.read8(0x0E00_1234), 0x7F);
 
-        flash_unlock(&mut bus);
-        bus.write8(0x0E00_5555, 0xA0);
-        bus.write8(0x0E00_1234, 0x7F);
-        assert_eq!(bus.read8(0x0E00_1234), 0x7F);
+        // FLASH1M_V103 sends a second unlock sequence before the sector command.
+        flash_unlock(&mut sector);
+        sector.write8(0x0E00_5555, 0x80);
+        flash_unlock(&mut sector);
+        sector.write8(0x0E00_1000, 0x30);
+        assert_eq!(sector.read8(0x0E00_1234), 0xFF);
+        assert!(sector.flash_dirty());
 
-        bus.load_flash(&vec![0x5A; 64 * 1024]).expect("64 KiB save");
-        assert_eq!(bus.flash()[0x0000_1234], 0x5A);
-        assert_eq!(bus.flash()[0x0001_1234], 0x5A);
-        assert!(!bus.flash_dirty());
-        assert!(bus.load_flash(&[0u8; 100]).is_err());
+        sector
+            .load_flash(&vec![0x5A; 64 * 1024])
+            .expect("64 KiB save");
+        assert_eq!(sector.flash()[0x0000_1234], 0x5A);
+        assert_eq!(sector.flash()[0x0001_1234], 0x5A);
+        assert!(!sector.flash_dirty());
+        assert!(sector.load_flash(&[0u8; 100]).is_err());
+
+        // Chip erase uses the same double-unlock shape with command 0x10.
+        let mut chip = bus();
+        flash_unlock(&mut chip);
+        chip.write8(0x0E00_5555, 0x80);
+        flash_unlock(&mut chip);
+        chip.write8(0x0E00_5555, 0x10);
+        assert!(chip.flash().iter().all(|byte| *byte == 0xFF));
     }
 }
