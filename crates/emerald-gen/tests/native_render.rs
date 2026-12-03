@@ -48,6 +48,107 @@ fn software_layer(state: &FrameState, dispcnt: u16) -> Vec<u32> {
 }
 
 #[test]
+#[ignore = "requires a Vulkan adapter and a 4800-frame run"]
+fn native_boot_parity() {
+    if IS_PLACEHOLDER {
+        return;
+    }
+    let rom = load_cartridge().expect("load").expect("present");
+    let mut runtime = Runtime::boot(rom.bytes().to_vec(), RuntimeConfig::default());
+    let targets = [
+        180u64, 300, 600, 900, 1200, 1800, 2400, 3000, 3600, 4200, 4800,
+    ];
+    let captured = Arc::new(Mutex::new(Vec::<(u64, FrameState, Vec<u32>)>::new()));
+    let capture_slot = Arc::clone(&captured);
+    let stop_at = *targets.last().expect("targets");
+    let _ = runtime.run_with(entry, move |frame| {
+        if targets.contains(&frame.index) {
+            capture_slot.lock().expect("capture lock").push((
+                frame.index,
+                FrameState::capture(&frame.display),
+                frame
+                    .pixels
+                    .iter()
+                    .map(|pixel| {
+                        (u32::from((pixel & 0x1F) << 3) << 16)
+                            | (u32::from(((pixel >> 5) & 0x1F) << 3) << 8)
+                            | u32::from(((pixel >> 10) & 0x1F) << 3)
+                    })
+                    .collect(),
+            ));
+        }
+        if frame.index >= stop_at {
+            FrameControl::Stop
+        } else {
+            FrameControl::Continue
+        }
+    });
+    let mut renderer = match WgpuRenderer::new() {
+        Ok(renderer) => renderer,
+        Err(error) => {
+            eprintln!("skipping native boot parity: {error}");
+            return;
+        }
+    };
+    let directory = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("target")
+        .join("test-saves");
+    std::fs::create_dir_all(&directory).expect("output dir");
+    let frames = captured.lock().expect("capture lock");
+    let mut unsupported = 0usize;
+    for (index, state, reference) in frames.iter() {
+        let Some(image) = renderer.draw(state).expect("native draw") else {
+            eprintln!(
+                "frame {index}: unsupported (mode {}, dispcnt {:#06X}, mosaic {:#06X})",
+                state.dispcnt & 7,
+                state.dispcnt,
+                state.effects.mosaic
+            );
+            unsupported += 1;
+            continue;
+        };
+        let mismatches = image
+            .pixels
+            .iter()
+            .zip(reference)
+            .filter(|(native, software)| native != software)
+            .count();
+        eprintln!(
+            "frame {index}: mode {}, {mismatches}/38400 pixels differ, bgcnt {:04X?}",
+            state.dispcnt & 7,
+            state.bgcnt
+        );
+        for sprite in 0..128 {
+            let base = sprite * 8;
+            let a0 = u16::from_le_bytes([state.oam[base], state.oam[base + 1]]);
+            if a0 & 0x0100 != 0 {
+                let a1 = u16::from_le_bytes([state.oam[base + 2], state.oam[base + 3]]);
+                let a2 = u16::from_le_bytes([state.oam[base + 4], state.oam[base + 5]]);
+                eprintln!("  affine sprite {sprite}: {a0:04X} {a1:04X} {a2:04X}");
+            }
+        }
+        if mismatches > 0 {
+            write_ppm(
+                &directory.join(format!("native-boot-{index}.ppm")),
+                image.width,
+                image.height,
+                &image.pixels,
+            );
+            write_ppm(
+                &directory.join(format!("native-boot-{index}-reference.ppm")),
+                240,
+                160,
+                reference,
+            );
+        }
+        assert_eq!(mismatches, 0, "frame {index} must match the software PPU");
+    }
+    assert_eq!(unsupported, 0, "the boot path should not need the fallback");
+}
+
+#[test]
 #[ignore = "requires a Vulkan adapter and a 6000-frame run"]
 fn native_title_parity() {
     if IS_PLACEHOLDER {

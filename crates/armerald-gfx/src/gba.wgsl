@@ -86,20 +86,29 @@ fn invalid_sample() -> Sample {
 fn text_bg(index: u32, pixel: vec2<i32>) -> Sample {
     let cnt = read16(0x08u + index * 2u);
     let size_bits = (cnt >> 14u) & 3u;
-    let size = 256u << size_bits;
-    if size > 256u {
-        return invalid_sample();
-    }
     let map_base = ((cnt >> 8u) & 0x1Fu) * 0x800u;
     let char_base = ((cnt >> 2u) & 3u) * 0x4000u;
     let colors256 = (cnt & 0x0080u) != 0u;
-    let tile_x = (u32(pixel.x) + read16(0x10u + index * 4u)) & (size - 1u);
-    let tile_y = (u32(pixel.y) + read16(0x12u + index * 4u)) & (size - 1u);
-    let tiles_per_row = size / 8u;
-    let map_offset = ((tile_y / 8u) * tiles_per_row + tile_x / 8u) * 2u;
+    let width_tiles = select(32u, 64u, (size_bits & 1u) != 0u);
+    let height_tiles = select(32u, 64u, (size_bits & 2u) != 0u);
+    let screen_x = (u32(pixel.x) + read16(0x10u + index * 4u)) % (width_tiles * 8u);
+    let screen_y = (u32(pixel.y) + read16(0x12u + index * 4u)) % (height_tiles * 8u);
+    let block_x = screen_x / 256u;
+    let block_y = screen_y / 256u;
+    var block = 0u;
+    if size_bits == 1u {
+        block = block_x;
+    } else if size_bits == 2u {
+        block = block_y;
+    } else if size_bits == 3u {
+        block = block_x + block_y * 2u;
+    }
+    let tile_x = (screen_x % 256u) / 8u;
+    let tile_y = (screen_y % 256u) / 8u;
+    let map_offset = block * 0x800u + (tile_y * 32u + tile_x) * 2u;
     let entry = vram16(map_base + map_offset);
-    var tx = tile_x % 8u;
-    var ty = tile_y % 8u;
+    var tx = screen_x % 8u;
+    var ty = screen_y % 8u;
     if (entry & 0x0400u) != 0u {
         tx = 7u - tx;
     }
@@ -131,9 +140,6 @@ fn affine_bg(index: u32, pixel: vec2<i32>) -> Sample {
     let cnt = read16(0x08u + index * 2u);
     let size_bits = (cnt >> 14u) & 3u;
     let size = 128u << size_bits;
-    if size > 256u {
-        return invalid_sample();
-    }
     let map_base = ((cnt >> 8u) & 0x1Fu) * 0x800u;
     let char_base = ((cnt >> 2u) & 3u) * 0x4000u;
     let base = (index - 2u) * 16u;
@@ -187,6 +193,62 @@ fn bg_sample(index: u32, pixel: vec2<i32>) -> Sample {
     return text_bg(index, pixel);
 }
 
+fn affine_reference(base: u32) -> vec2<i32> {
+    let low_x = read16(0x28u + base);
+    let high_x = read16(0x2Au + base) & 0x0FFFu;
+    let low_y = read16(0x2Cu + base);
+    let high_y = read16(0x2Eu + base) & 0x0FFFu;
+    let raw_x = (high_x << 16u) | low_x;
+    let raw_y = (high_y << 16u) | low_y;
+    let sign_x = select(0u, 0xF0000000u, (high_x & 0x0800u) != 0u);
+    let sign_y = select(0u, 0xF0000000u, (high_y & 0x0800u) != 0u);
+    return vec2<i32>(bitcast<i32>(raw_x | sign_x), bitcast<i32>(raw_y | sign_y));
+}
+
+fn bitmap_sample(pixel: vec2<i32>, mode: u32) -> Sample {
+    let reference = affine_reference(0u);
+    let pa = s16(read16(0x20u));
+    let pb = s16(read16(0x22u));
+    let pc = s16(read16(0x24u));
+    let pd = s16(read16(0x26u));
+    let sample_x = (reference.x + pa * pixel.x + pb * pixel.y) >> 8;
+    let sample_y = (reference.y + pc * pixel.x + pd * pixel.y) >> 8;
+    let page = select(0u, 0xA000u, (read16(0u) & 0x0010u) != 0u);
+    var color = vec4<f32>(0.0);
+    var valid = true;
+    if mode == 3u {
+        if sample_x < 0 || sample_y < 0 || sample_x >= WIDTH || sample_y >= HEIGHT {
+            valid = false;
+        } else {
+            let address = (u32(sample_y) * u32(WIDTH) + u32(sample_x)) * 2u;
+            color = bgr555(vram16(address));
+        }
+    } else if mode == 4u {
+        if sample_x < 0 || sample_y < 0 || sample_x >= WIDTH || sample_y >= HEIGHT {
+            valid = false;
+        } else {
+            let index = vram8(page + u32(sample_y) * u32(WIDTH) + u32(sample_x));
+            if index == 0u {
+                valid = false;
+            } else {
+                color = palette_color(index, false);
+            }
+        }
+    } else {
+        if sample_x < 0 || sample_y < 0 || sample_x >= 160 || sample_y >= 128 {
+            valid = false;
+        } else {
+            let address = page + (u32(sample_y) * 160u + u32(sample_x)) * 2u;
+            color = bgr555(vram16(address));
+        }
+    }
+    if !valid {
+        return invalid_sample();
+    }
+    let priority = read16(0x0Cu) & 3u;
+    return Sample(color, priority, 3u, true, false);
+}
+
 fn sprite_dimensions(shape: u32, size: u32) -> vec2<u32> {
     if shape == 0u {
         return vec2<u32>(8u << size, 8u << size);
@@ -209,6 +271,14 @@ fn sprite_dimensions(shape: u32, size: u32) -> vec2<u32> {
     return vertical[size];
 }
 
+fn oam_byte(address: u32) -> u32 {
+    return (oam[address / 4u] >> ((address % 4u) * 8u)) & 0xFFu;
+}
+
+fn oam_s16(address: u32) -> i32 {
+    return s16(oam_byte(address) | (oam_byte(address + 1u) << 8u));
+}
+
 fn obj_sample(pixel: vec2<i32>) -> Sample {
     let dispcnt = read16(0u);
     let one_dimensional = (dispcnt & 0x0040u) != 0u;
@@ -219,13 +289,10 @@ fn obj_sample(pixel: vec2<i32>) -> Sample {
         let a1 = packed >> 16u;
         let a2 = oam[i * 2u + 1u] & 0xFFFFu;
         let rot_scale = (a0 & 0x0100u) != 0u;
+        let double_size = rot_scale && (a0 & 0x0200u) != 0u;
         let disabled = !rot_scale && (a0 & 0x0200u) != 0u;
         let object_mode = (a0 >> 10u) & 3u;
         if disabled || object_mode == 3u || object_mode == 2u {
-            continue;
-        }
-        // Affine sprites are handled by the software fallback for now.
-        if rot_scale {
             continue;
         }
         let shape = (a0 >> 14u) & 3u;
@@ -233,45 +300,69 @@ fn obj_sample(pixel: vec2<i32>) -> Sample {
         if shape == 3u {
             continue;
         }
-        let dimensions = sprite_dimensions(shape, size);
+        let texture = sprite_dimensions(shape, size);
+        let box = select(texture, texture * 2u, double_size);
         let x0 = i32(a1 & 0x01FFu);
         let y0 = i32(a0 & 0x00FFu);
-        let sx = select(x0, x0 - 512, x0 >= 256);
-        var dx = pixel.x - sx;
-        var dy = pixel.y - y0;
-        if dy < 0 {
-            dy = 256 + dy;
+        let left = select(x0, x0 - 512, x0 >= 256);
+        var local_y = pixel.y - y0;
+        if local_y < 0 {
+            local_y = 256 + local_y;
         }
-        if dx < 0 || dy < 0 || dx >= i32(dimensions.x) || dy >= i32(dimensions.y) {
+        let screen_x = pixel.x - left;
+        if screen_x < 0 || local_y < 0
+            || screen_x >= i32(box.x) || local_y >= i32(box.y)
+        {
             continue;
         }
-        if (a1 & 0x1000u) != 0u {
-            dx = i32(dimensions.x) - 1 - dx;
+        var tex_x: i32 = 0;
+        var tex_y: i32 = 0;
+        if rot_scale {
+            let affine_index = (a1 >> 9u) & 0x1Fu;
+            let param = 6u + affine_index * 0x20u;
+            let pa = oam_s16(param);
+            let pb = oam_s16(param + 8u);
+            let pc = oam_s16(param + 16u);
+            let pd = oam_s16(param + 24u);
+            let centre_x = screen_x - i32(box.x) / 2;
+            let centre_y = local_y - i32(box.y) / 2;
+            tex_x = ((pa * centre_x + pb * centre_y) >> 8) + i32(texture.x) / 2;
+            tex_y = ((pc * centre_x + pd * centre_y) >> 8) + i32(texture.y) / 2;
+        } else {
+            tex_x = screen_x;
+            tex_y = local_y;
+            if (a1 & 0x1000u) != 0u {
+                tex_x = i32(texture.x) - 1 - tex_x;
+            }
+            if (a1 & 0x2000u) != 0u {
+                tex_y = i32(texture.y) - 1 - tex_y;
+            }
         }
-        if (a1 & 0x2000u) != 0u {
-            dy = i32(dimensions.y) - 1 - dy;
+        if tex_x < 0 || tex_y < 0 || tex_x >= i32(texture.x) || tex_y >= i32(texture.y) {
+            continue;
         }
         let colors256 = (a0 & 0x2000u) != 0u;
         let tile_base = a2 & 0x03FFu;
         let tile_units = select(1u, 2u, colors256);
         var tile = 0u;
         if one_dimensional {
-            tile = tile_base + (u32(dy) / 8u * (dimensions.x / 8u) + u32(dx) / 8u) * tile_units;
+            tile = tile_base
+                + (u32(tex_y) / 8u * (texture.x / 8u) + u32(tex_x) / 8u) * tile_units;
         } else {
-            tile = tile_base + (u32(dy) / 8u) * 0x20u + u32(dx) / 8u;
+            tile = tile_base + (u32(tex_y) / 8u) * 0x20u + u32(tex_x) / 8u;
         }
         let address = 0x10000u + tile * 32u;
         var palette_index = 0u;
         if colors256 {
-            let color = vram8(address + (u32(dy) % 8u) * 8u + u32(dx) % 8u);
+            let color = vram8(address + (u32(tex_y) % 8u) * 8u + u32(tex_x) % 8u);
             if color == 0u {
                 continue;
             }
             palette_index = color;
         } else {
-            let address2 = address + (u32(dy) % 8u) * 4u + (u32(dx) % 8u) / 2u;
+            let address2 = address + (u32(tex_y) % 8u) * 4u + (u32(tex_x) % 8u) / 2u;
             let packed_color = vram8(address2);
-            let color = select(packed_color & 0x0Fu, packed_color >> 4u, (u32(dx) & 1u) != 0u);
+            let color = select(packed_color & 0x0Fu, packed_color >> 4u, (u32(tex_x) & 1u) != 0u);
             if color == 0u {
                 continue;
             }
@@ -336,14 +427,18 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
         return vec4<f32>(1.0);
     }
     let mode = dispcnt & 7u;
-    if mode > 2u {
+    if mode > 5u {
         return vec4<f32>(0.0);
     }
     var top = Sample(vec4<f32>(0.0, 0.0, 0.0, 1.0), 4u, 9u, true, false);
     top.color = textureLoad(palette_tex, vec2<i32>(0, 0), 0);
     var second = invalid_sample();
-    for (var layer = 0u; layer < 4u; layer = layer + 1u) {
-        consider(bg_sample(layer, pixel), &top, &second);
+    if mode >= 3u {
+        consider(bitmap_sample(pixel, mode), &top, &second);
+    } else {
+        for (var layer = 0u; layer < 4u; layer = layer + 1u) {
+            consider(bg_sample(layer, pixel), &top, &second);
+        }
     }
     consider(obj_sample(pixel), &top, &second);
     var color = top.color;
@@ -377,4 +472,5 @@ fn fs_main(@builtin(position) position: vec4<f32>) -> @location(0) vec4<f32> {
     }
     return color;
 }
+
 

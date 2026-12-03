@@ -11,22 +11,15 @@ const SHADER: &str = include_str!("gba.wgsl");
 /// by the software PPU instead.
 fn unsupported(frame: &FrameState) -> bool {
     let mode = frame.dispcnt & 7;
-    if mode > 2 || frame.dispcnt & 0xE000 != 0 || frame.effects.mosaic != 0 {
+    if mode > 5 || frame.dispcnt & 0xE000 != 0 || frame.effects.mosaic != 0 {
         return true;
     }
-    for (index, &cnt) in frame.bgcnt.iter().enumerate() {
-        let size = (cnt >> 14) & 3;
-        if size > 0 && !(mode == 1 && index == 2) {
-            // Larger text/affine maps need the block layout; keep the first backend to
-            // 256x256 layers so parity is testable.
-            return true;
-        }
-    }
-    // Affine sprites are skipped by the shader.
+    // Affine sprites are reconstructed by the shader, including the double-size box.
     for index in 0..128 {
         let base = index * 8;
         let a0 = u16::from_le_bytes([frame.oam[base], frame.oam[base + 1]]);
-        if a0 & 0x0100 != 0 && a0 & 0x0200 == 0 {
+        if a0 & 0x1000 != 0 && a0 & 0x0200 == 0 {
+            // Per-sprite mosaic needs the mosaic block size; fall back until it is modelled.
             return true;
         }
     }
